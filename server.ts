@@ -1,0 +1,195 @@
+// bb-plugin-github-radar — Universal configurable GitHub discovery & taste-learning plugin for BB.
+
+import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import {
+  fetchWatchedUsersRepos,
+  loadConfig,
+  loadRadarFeed,
+  loadTasteProfile,
+  openExternalUrl,
+  postToTelegramViaBlindVault,
+  refreshRadarFeed,
+  resetTasteProfile,
+  saveConfig,
+  setRadarReaction,
+  startRadarChat,
+  type RadarConfig,
+  type RadarFeedFile,
+  type RadarItem,
+  type RadarReactionType,
+  type RadarTasteProfile,
+} from "./radar-engine.js";
+
+export type { RadarConfig, RadarFeedFile, RadarItem, RadarReactionType, RadarTasteProfile };
+
+export const rpcContract = defineRpcContract({
+  radar_get_state: {
+    input: z.null(),
+    output: z.object({
+      config: z.any(),
+      feed: z.any(),
+      taste: z.any(),
+    }),
+  },
+  radar_save_config: {
+    input: z.record(z.string(), z.any()),
+    output: z.object({ ok: z.boolean(), config: z.any() }),
+  },
+  radar_refresh: {
+    input: z.null(),
+    output: z.object({ ok: z.boolean(), feed: z.any(), error: z.string() }),
+  },
+  radar_watched_repos: {
+    input: z.null(),
+    output: z.object({ items: z.array(z.any()), updatedAt: z.string() }),
+  },
+  radar_react: {
+    input: z.object({
+      id: z.string().min(1),
+      reaction: z.enum(["save", "fork", "skip", "video"]).nullable(),
+      item: z.any().optional(),
+      note: z.string().optional(),
+    }),
+    output: z.object({ ok: z.boolean(), taste: z.any() }),
+  },
+  radar_reset_taste: {
+    input: z.null(),
+    output: z.object({ ok: z.boolean(), taste: z.any() }),
+  },
+  radar_open_url: {
+    input: z.object({ url: z.string().min(1) }),
+    output: z.object({ ok: z.boolean(), error: z.string() }),
+  },
+  radar_start_chat: {
+    input: z.object({
+      fullName: z.string().min(1),
+      url: z.string().min(1),
+      stars: z.number().optional(),
+      language: z.string().optional(),
+      description: z.string().optional(),
+      summaryRu: z.string().optional(),
+      releaseTag: z.string().optional(),
+      releaseUrl: z.string().optional(),
+      projectId: z.string().optional(),
+    }),
+    output: z.object({ ok: z.boolean(), threadId: z.string(), error: z.string() }),
+  },
+  radar_post_telegram: {
+    input: z.object({
+      fullName: z.string().min(1),
+      url: z.string().min(1),
+      stars: z.number().optional(),
+      language: z.string().optional(),
+      description: z.string().optional(),
+      summaryRu: z.string().optional(),
+      hookIdea: z.string().optional(),
+      releaseTag: z.string().optional(),
+      releaseUrl: z.string().optional(),
+      hasInstaller: z.boolean().optional(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      channel: z.string(),
+      messageId: z.number(),
+      error: z.string(),
+    }),
+  },
+});
+
+const RADAR_CHANGED = "radar-changed";
+
+export default async function plugin(bb: BbPluginApi) {
+  bb.log.info("GitHub Radar loaded");
+
+  const broadcast = () => {
+    bb.realtime.publish(RADAR_CHANGED, { at: Date.now() });
+  };
+
+  bb.rpc.register(rpcContract, {
+    radar_get_state: async () => {
+      const [config, feed, taste] = await Promise.all([
+        loadConfig(),
+        loadRadarFeed(),
+        loadTasteProfile(),
+      ]);
+      return { config, feed, taste };
+    },
+    radar_save_config: async (partial) => {
+      const config = await saveConfig(partial as Partial<RadarConfig>);
+      broadcast();
+      return { ok: true, config };
+    },
+    radar_refresh: async () => {
+      const res = await refreshRadarFeed();
+      broadcast();
+      return res;
+    },
+    radar_watched_repos: async () => fetchWatchedUsersRepos(),
+    radar_react: async (input) => {
+      const res = await setRadarReaction(input);
+      broadcast();
+      return res;
+    },
+    radar_reset_taste: async () => {
+      const taste = await resetTasteProfile();
+      broadcast();
+      return { ok: true, taste };
+    },
+    radar_open_url: async ({ url }) => openExternalUrl(url),
+    radar_start_chat: async (input) => startRadarChat(input),
+    radar_post_telegram: async (input) => postToTelegramViaBlindVault(input),
+  });
+
+  const usage = [
+    "GitHub Radar — Early Open-Source Discovery",
+    "",
+    "Usage:",
+    "  bb github-radar list [--json]",
+    "  bb github-radar refresh [--json]",
+    "  bb github-radar config [--json]",
+  ].join("\n");
+
+  bb.cli.register({
+    name: "github-radar",
+    summary: "Discover fresh GitHub repositories with customizable filters and taste learning",
+    commands: [
+      { name: "list", summary: "List current radar feed items", usage: "bb github-radar list [--json]" },
+      { name: "refresh", summary: "Fetch fresh repositories using saved rules", usage: "bb github-radar refresh [--json]" },
+      { name: "config", summary: "Show current radar filter settings", usage: "bb github-radar config [--json]" },
+    ],
+    async run(argv) {
+      const json = argv.includes("--json");
+      const sub = argv.find((a) => !a.startsWith("-"));
+      if (!sub || sub === "help") return { exitCode: 0, stdout: usage };
+
+      if (sub === "config") {
+        const cfg = await loadConfig();
+        return { exitCode: 0, stdout: JSON.stringify(cfg, null, 2) };
+      }
+      if (sub === "list") {
+        const feed = await loadRadarFeed();
+        if (json) return { exitCode: 0, stdout: JSON.stringify(feed, null, 2) };
+        if (feed.items.length === 0) return { exitCode: 0, stdout: "Radar feed is empty. Run: bb github-radar refresh" };
+        return {
+          exitCode: 0,
+          stdout: feed.items.map((i) => `${i.fullName} (★${i.stars}, ${i.language || "?"}) — ${i.summaryRu || i.description}`).join("\n"),
+        };
+      }
+      if (sub === "refresh") {
+        const res = await refreshRadarFeed();
+        broadcast();
+        if (!res.ok) return { exitCode: 1, stderr: res.error };
+        return {
+          exitCode: 0,
+          stdout: json ? JSON.stringify(res.feed, null, 2) : `Refreshed ${res.feed.items.length} repositories.`,
+        };
+      }
+      return { exitCode: 1, stderr: usage };
+    },
+  });
+
+  bb.onDispose(() => {
+    bb.log.info("GitHub Radar disposed");
+  });
+}

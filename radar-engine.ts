@@ -1,0 +1,756 @@
+import { execFile } from "node:child_process";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+export type RadarMaturity = "ready" | "prototype";
+export type RadarReactionType = "save" | "fork" | "skip" | "video";
+export type RadarSortBy = "taste" | "stars" | "updated" | "forks";
+
+export interface RadarRelease {
+  tag: string;
+  name: string;
+  publishedAt: string;
+  url: string;
+  hasInstaller: boolean;
+}
+
+export interface RadarItem {
+  id: string;
+  fullName: string;
+  name: string;
+  owner: string;
+  url: string;
+  description: string;
+  summaryRu: string;
+  hookIdea: string;
+  language: string;
+  stars: number;
+  forks: number;
+  topics: string[];
+  createdAt: string;
+  pushedAt: string;
+  latestRelease: RadarRelease | null;
+  maturity: RadarMaturity;
+  source: "radar-fetch" | "agent-curated";
+  score: number;
+}
+
+export interface RadarReactionEntry {
+  reaction: "save" | "fork" | "skip";
+  at: string;
+  note: string;
+  fullName: string;
+  url: string;
+  language: string;
+  topics: string[];
+  description: string;
+  summaryRu: string;
+  hookIdea: string;
+  stars: number;
+  maturity: RadarMaturity;
+  latestRelease: RadarRelease | null;
+}
+
+export interface RadarTasteProfile {
+  updatedAt: string;
+  reactions: Record<string, RadarReactionEntry>;
+  preferredTopics: Record<string, number>;
+  preferredLanguages: Record<string, number>;
+  avoidTopics: Record<string, number>;
+}
+
+export interface RadarFeedFile {
+  updatedAt: string;
+  mode: string;
+  items: RadarItem[];
+}
+
+export interface RadarConfig {
+  days: number;
+  minStars: number;
+  maxStars: number;
+  minForks: number;
+  limit: number;
+  sortBy: RadarSortBy;
+  onlyWithRelease: boolean;
+  includeTopics: string[];
+  excludeTopics: string[];
+  watchedUsers: string[];
+  saveLabel: string;
+  telegramChannel: string;
+  telegramVaultKey: string;
+}
+
+export const DEFAULT_RADAR_CONFIG: RadarConfig = {
+  days: 14,
+  minStars: 5,
+  maxStars: 3000,
+  minForks: 0,
+  limit: 18,
+  sortBy: "taste",
+  onlyWithRelease: false,
+  includeTopics: [],
+  excludeTopics: [],
+  watchedUsers: [],
+  saveLabel: "",
+  telegramChannel: "",
+  telegramVaultKey: "",
+};
+
+const RADAR_DIR = path.join(os.homedir(), ".bb", "github-radar");
+const CONFIG_PATH = path.join(RADAR_DIR, "config.json");
+const FEED_PATH = path.join(RADAR_DIR, "feed.json");
+const TASTE_PATH = path.join(RADAR_DIR, "taste.json");
+
+const DEFAULT_NOISE_RE =
+  /(^(awesome-|dotfiles|leetcode|advent-of-code|homework|bootcamp|tutorial|cheatsheet|interview|roadmap|curated-list)|cheat|aimbot|wallhack|spoofer|skin-changer|crack|keygen)/i;
+
+async function ensureDir(): Promise<void> {
+  await mkdir(RADAR_DIR, { recursive: true });
+}
+
+function normalizeReaction(r: string): "save" | "fork" | "skip" {
+  if (r === "video" || r === "save") return "save";
+  if (r === "fork") return "fork";
+  return "skip";
+}
+
+function resolveBbCmd(): { cmd: string; prefixArgs: string[] } {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+  const bbCmd = path.join(
+    localAppData,
+    "Programs",
+    "bb",
+    "resources",
+    "app.asar.unpacked",
+    "node_modules",
+    "bb-app",
+    "host-daemon",
+    "dist",
+    "bb.cmd",
+  );
+  if (process.platform === "win32") {
+    return { cmd: "cmd.exe", prefixArgs: ["/c", bbCmd] };
+  }
+  return { cmd: "bb", prefixArgs: [] };
+}
+
+export async function loadConfig(): Promise<RadarConfig> {
+  try {
+    const raw = (await readFile(CONFIG_PATH, "utf8")).replace(/^\uFEFF/, "");
+    const p = JSON.parse(raw);
+    return {
+      days: Math.max(1, Math.min(365, Number(p?.days ?? DEFAULT_RADAR_CONFIG.days) || 14)),
+      minStars: Math.max(0, Number(p?.minStars ?? DEFAULT_RADAR_CONFIG.minStars) || 0),
+      maxStars: Math.max(1, Number(p?.maxStars ?? DEFAULT_RADAR_CONFIG.maxStars) || 3000),
+      minForks: Math.max(0, Number(p?.minForks ?? DEFAULT_RADAR_CONFIG.minForks) || 0),
+      limit: Math.max(4, Math.min(40, Number(p?.limit ?? DEFAULT_RADAR_CONFIG.limit) || 18)),
+      sortBy: ["taste", "stars", "updated", "forks"].includes(p?.sortBy)
+        ? (p.sortBy as RadarSortBy)
+        : "taste",
+      onlyWithRelease: Boolean(p?.onlyWithRelease),
+      includeTopics: Array.isArray(p?.includeTopics)
+        ? p.includeTopics.map((x: unknown) => String(x).trim()).filter(Boolean)
+        : [],
+      excludeTopics: Array.isArray(p?.excludeTopics)
+        ? p.excludeTopics.map((x: unknown) => String(x).trim()).filter(Boolean)
+        : [],
+      watchedUsers: Array.isArray(p?.watchedUsers)
+        ? p.watchedUsers.map((x: unknown) => String(x).trim()).filter(Boolean)
+        : [],
+      saveLabel: typeof p?.saveLabel === "string" ? p.saveLabel.trim() : "",
+      telegramChannel: typeof p?.telegramChannel === "string" ? p.telegramChannel.trim() : "",
+      telegramVaultKey: typeof p?.telegramVaultKey === "string" ? p.telegramVaultKey.trim() : "",
+    };
+  } catch {
+    return { ...DEFAULT_RADAR_CONFIG };
+  }
+}
+
+export async function saveConfig(partial: Partial<RadarConfig>): Promise<RadarConfig> {
+  const current = await loadConfig();
+  const merged: RadarConfig = {
+    ...current,
+    ...partial,
+    days: Math.max(1, Math.min(365, Number(partial.days ?? current.days) || 14)),
+    minStars: Math.max(0, Number(partial.minStars ?? current.minStars) || 0),
+    maxStars: Math.max(1, Number(partial.maxStars ?? current.maxStars) || 3000),
+    minForks: Math.max(0, Number(partial.minForks ?? current.minForks) || 0),
+    limit: Math.max(4, Math.min(40, Number(partial.limit ?? current.limit) || 18)),
+  };
+  await ensureDir();
+  await writeFile(CONFIG_PATH, JSON.stringify(merged, null, 2), "utf8");
+  return merged;
+}
+
+function emptyTaste(): RadarTasteProfile {
+  return {
+    updatedAt: new Date().toISOString(),
+    reactions: {},
+    preferredTopics: {},
+    preferredLanguages: {},
+    avoidTopics: {},
+  };
+}
+
+function recomputeWeights(taste: RadarTasteProfile): RadarTasteProfile {
+  const preferredTopics: Record<string, number> = {};
+  const preferredLanguages: Record<string, number> = {};
+  const avoidTopics: Record<string, number> = {};
+
+  for (const entry of Object.values(taste.reactions)) {
+    const lang = (entry.language || "").trim().toLowerCase();
+    const topics = Array.isArray(entry.topics) ? entry.topics : [];
+    const kind = normalizeReaction(entry.reaction);
+    if (kind === "save" || kind === "fork") {
+      if (lang) preferredLanguages[lang] = (preferredLanguages[lang] || 0) + 1;
+      for (const t of topics) {
+        const k = t.trim().toLowerCase();
+        if (k) preferredTopics[k] = (preferredTopics[k] || 0) + 1;
+      }
+    } else if (kind === "skip") {
+      for (const t of topics) {
+        const k = t.trim().toLowerCase();
+        if (k) avoidTopics[k] = (avoidTopics[k] || 0) + 1;
+      }
+    }
+  }
+
+  return {
+    ...taste,
+    updatedAt: new Date().toISOString(),
+    preferredTopics,
+    preferredLanguages,
+    avoidTopics,
+  };
+}
+
+export async function loadTasteProfile(): Promise<RadarTasteProfile> {
+  try {
+    const raw = (await readFile(TASTE_PATH, "utf8")).replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    const rawReactions = parsed?.reactions && typeof parsed.reactions === "object" ? parsed.reactions : {};
+    const reactions: Record<string, RadarReactionEntry> = {};
+    for (const [k, v] of Object.entries<any>(rawReactions)) {
+      if (!v || typeof v !== "object") continue;
+      reactions[k] = {
+        reaction: normalizeReaction(String(v.reaction || "skip")),
+        at: String(v.at || ""),
+        note: String(v.note || ""),
+        fullName: String(v.fullName || k),
+        url: String(v.url || `https://github.com/${k}`),
+        language: String(v.language || ""),
+        topics: Array.isArray(v.topics) ? v.topics.map(String) : [],
+        description: String(v.description || ""),
+        summaryRu: String(v.summaryRu || ""),
+        hookIdea: String(v.hookIdea || ""),
+        stars: Number(v.stars || 0),
+        maturity: v.maturity === "ready" ? "ready" : "prototype",
+        latestRelease: v.latestRelease ?? null,
+      };
+    }
+    return recomputeWeights({
+      updatedAt: String(parsed?.updatedAt || new Date().toISOString()),
+      reactions,
+      preferredTopics: {},
+      preferredLanguages: {},
+      avoidTopics: {},
+    });
+  } catch {
+    return emptyTaste();
+  }
+}
+
+export async function resetTasteProfile(): Promise<RadarTasteProfile> {
+  const fresh = emptyTaste();
+  await ensureDir();
+  await writeFile(TASTE_PATH, JSON.stringify(fresh, null, 2), "utf8");
+  return fresh;
+}
+
+export async function setRadarReaction(input: {
+  id: string;
+  reaction: RadarReactionType | null;
+  item?: Partial<RadarItem>;
+  note?: string;
+}): Promise<{ ok: boolean; taste: RadarTasteProfile }> {
+  const taste = await loadTasteProfile();
+  if (input.reaction === null) {
+    delete taste.reactions[input.id];
+  } else {
+    const existing = taste.reactions[input.id];
+    const src = input.item;
+    taste.reactions[input.id] = {
+      reaction: normalizeReaction(input.reaction),
+      at: new Date().toISOString(),
+      note: input.note ?? existing?.note ?? "",
+      fullName: src?.fullName || existing?.fullName || input.id,
+      url: src?.url || existing?.url || `https://github.com/${input.id}`,
+      language: src?.language || existing?.language || "",
+      topics: Array.isArray(src?.topics) ? src.topics.map(String) : existing?.topics || [],
+      description: src?.description || existing?.description || "",
+      summaryRu: src?.summaryRu || existing?.summaryRu || "",
+      hookIdea: src?.hookIdea || existing?.hookIdea || "",
+      stars: typeof src?.stars === "number" ? src.stars : existing?.stars || 0,
+      maturity: src?.maturity === "ready" ? "ready" : existing?.maturity || "prototype",
+      latestRelease: src?.latestRelease ?? existing?.latestRelease ?? null,
+    };
+  }
+  const updated = recomputeWeights(taste);
+  await ensureDir();
+  await writeFile(TASTE_PATH, JSON.stringify(updated, null, 2), "utf8");
+  return { ok: true, taste: updated };
+}
+
+export async function loadRadarFeed(): Promise<RadarFeedFile> {
+  try {
+    const raw = (await readFile(FEED_PATH, "utf8")).replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    const items: RadarItem[] = Array.isArray(parsed?.items)
+      ? parsed.items.map((r: any) => ({
+          id: String(r.id || r.fullName || ""),
+          fullName: String(r.fullName || r.id || ""),
+          name: String(r.name || ""),
+          owner: String(r.owner || ""),
+          url: String(r.url || ""),
+          description: String(r.description || ""),
+          summaryRu: String(r.summaryRu || ""),
+          hookIdea: String(r.hookIdea || ""),
+          language: String(r.language || ""),
+          stars: Number(r.stars || 0),
+          forks: Number(r.forks || 0),
+          topics: Array.isArray(r.topics) ? r.topics.map(String) : [],
+          createdAt: String(r.createdAt || ""),
+          pushedAt: String(r.pushedAt || ""),
+          latestRelease: r.latestRelease ?? null,
+          maturity: r.maturity === "ready" ? "ready" : "prototype",
+          source: r.source === "agent-curated" ? "agent-curated" : "radar-fetch",
+          score: Number(r.score || 0),
+        }))
+      : [];
+    return {
+      updatedAt: String(parsed?.updatedAt || ""),
+      mode: String(parsed?.mode || "radar-fetch"),
+      items,
+    };
+  } catch {
+    return { updatedAt: "", mode: "empty", items: [] };
+  }
+}
+
+async function fetchLatestRelease(
+  fullName: string,
+  headers: Record<string, string>,
+): Promise<RadarRelease | null> {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${fullName}/releases/latest`, { headers });
+    if (!res.ok) return null;
+    const rel = (await res.json()) as any;
+    if (!rel?.tag_name) return null;
+    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    const hasInstaller = assets.some((a: any) =>
+      /\.(exe|msi|msix|dmg|appimage|deb|zip|7z)$/i.test(String(a?.name || "")),
+    );
+    return {
+      tag: String(rel.tag_name),
+      name: String(rel.name || rel.tag_name),
+      publishedAt: String(rel.published_at || ""),
+      url: String(rel.html_url || ""),
+      hasInstaller,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeedFile; error: string }> {
+  const [cfg, taste] = await Promise.all([loadConfig(), loadTasteProfile()]);
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "bb-plugin-github-radar/0.1.0",
+  };
+
+  const sinceDate = new Date(Date.now() - cfg.days * 86_400_000).toISOString().slice(0, 10);
+  const starRange = `${cfg.minStars}..${Math.max(cfg.minStars, cfg.maxStars)}`;
+  const forkClause = cfg.minForks > 0 ? ` forks:>=${cfg.minForks}` : "";
+
+  const queries: string[] = [];
+  if (cfg.includeTopics.length > 0) {
+    for (const topic of cfg.includeTopics.slice(0, 3)) {
+      queries.push(`created:>${sinceDate} stars:${starRange}${forkClause} topic:${topic} fork:false archived:false`);
+    }
+  } else {
+    const mid = Math.min(250, Math.max(cfg.minStars + 1, Math.floor(cfg.maxStars / 4)));
+    if (cfg.minStars < mid && cfg.maxStars > mid) {
+      queries.push(`created:>${sinceDate} stars:${cfg.minStars}..${mid}${forkClause} fork:false archived:false`);
+      queries.push(`created:>${sinceDate} stars:${mid}..${cfg.maxStars}${forkClause} fork:false archived:false`);
+    } else {
+      queries.push(`created:>${sinceDate} stars:${starRange}${forkClause} fork:false archived:false`);
+    }
+  }
+
+  const ghSort = cfg.sortBy === "stars" ? "stars" : cfg.sortBy === "forks" ? "forks" : "updated";
+  const excludeLower = cfg.excludeTopics.map((x) => x.toLowerCase());
+  const seen = new Set<string>();
+  const rawList: RadarItem[] = [];
+
+  try {
+    for (const q of queries) {
+      const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=${ghSort}&order=desc&per_page=25`;
+      const resp = await fetch(url, { headers });
+      if (!resp.ok) {
+        if (resp.status === 403) {
+          throw new Error("GitHub API rate limit reached. Try again in a minute.");
+        }
+        continue;
+      }
+      const data = (await resp.json()) as any;
+      const items = Array.isArray(data?.items) ? data.items : [];
+      for (const r of items) {
+        const id = String(r.full_name || "");
+        if (!id || seen.has(id)) continue;
+        if (taste.reactions[id]?.reaction === "skip") continue;
+        const desc = String(r.description || "").trim();
+        if (desc.length < 12 || Number(r.size || 0) < 20) continue;
+        if (DEFAULT_NOISE_RE.test(String(r.name || ""))) continue;
+
+        const topics: string[] = Array.isArray(r.topics) ? r.topics.map(String) : [];
+        const hay = `${id} ${desc} ${topics.join(" ")}`.toLowerCase();
+        if (excludeLower.some((ex) => ex && hay.includes(ex))) continue;
+
+        seen.add(id);
+        const lang = String(r.language || "");
+        let score = 10;
+        if (lang && taste.preferredLanguages[lang.toLowerCase()]) {
+          score += Math.min(taste.preferredLanguages[lang.toLowerCase()] * 4, 20);
+        }
+        for (const t of topics) {
+          const tl = t.toLowerCase();
+          if (taste.preferredTopics[tl]) score += Math.min(taste.preferredTopics[tl] * 5, 25);
+          if (taste.avoidTopics[tl]) score -= Math.min(taste.avoidTopics[tl] * 5, 25);
+        }
+        if (r.homepage) score += 3;
+        const stars = Number(r.stargazers_count || 0);
+        if (stars >= 8 && stars <= 300) score += 4;
+
+        rawList.push({
+          id,
+          fullName: id,
+          name: String(r.name || ""),
+          owner: String(r.owner?.login || ""),
+          url: String(r.html_url || ""),
+          description: desc,
+          summaryRu: "",
+          hookIdea: "",
+          language: lang,
+          stars,
+          forks: Number(r.forks_count || 0),
+          topics,
+          createdAt: String(r.created_at || ""),
+          pushedAt: String(r.pushed_at || ""),
+          latestRelease: null,
+          maturity: "prototype",
+          source: "radar-fetch",
+          score,
+        });
+      }
+    }
+
+    rawList.sort((a, b) => {
+      if (cfg.sortBy === "stars") return b.stars - a.stars;
+      if (cfg.sortBy === "forks") return b.forks - a.forks;
+      if (cfg.sortBy === "updated") return b.pushedAt.localeCompare(a.pushedAt);
+      if (b.score !== a.score) return b.score - a.score;
+      return b.pushedAt.localeCompare(a.pushedAt);
+    });
+
+    const selected = rawList.slice(0, cfg.onlyWithRelease ? Math.min(rawList.length, cfg.limit * 2) : cfg.limit);
+    const enriched: RadarItem[] = [];
+    for (const item of selected) {
+      const rel = await fetchLatestRelease(item.fullName, headers);
+      if (rel) {
+        item.latestRelease = rel;
+        item.maturity = "ready";
+      }
+      if (cfg.onlyWithRelease && item.maturity !== "ready") continue;
+      enriched.push(item);
+      if (enriched.length >= cfg.limit) break;
+    }
+
+    const feed: RadarFeedFile = {
+      updatedAt: new Date().toISOString(),
+      mode: "radar-fetch",
+      items: enriched,
+    };
+    await ensureDir();
+    await writeFile(FEED_PATH, JSON.stringify(feed, null, 2), "utf8");
+    return { ok: true, feed, error: "" };
+  } catch (err) {
+    const existing = await loadRadarFeed();
+    return {
+      ok: false,
+      feed: existing,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function fetchWatchedUsersRepos(): Promise<{ items: RadarItem[]; updatedAt: string }> {
+  const cfg = await loadConfig();
+  if (cfg.watchedUsers.length === 0) {
+    return { items: [], updatedAt: new Date().toISOString() };
+  }
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "bb-plugin-github-radar/0.1.0",
+  };
+  const collected: RadarItem[] = [];
+
+  for (const user of cfg.watchedUsers) {
+    try {
+      const resp = await fetch(
+        `https://api.github.com/users/${encodeURIComponent(user)}/repos?type=all&sort=pushed&per_page=15`,
+        { headers },
+      );
+      if (!resp.ok) continue;
+      const repos = (await resp.json()) as any[];
+      if (!Array.isArray(repos)) continue;
+      let relChecked = 0;
+      for (const r of repos) {
+        const topics: string[] = Array.isArray(r.topics) ? r.topics.map(String) : [];
+        if (r.fork && !topics.includes("fork")) topics.unshift("fork");
+        let latestRelease: RadarRelease | null = null;
+        let maturity: RadarMaturity = "prototype";
+        if (!r.fork && relChecked < 6) {
+          relChecked++;
+          latestRelease = await fetchLatestRelease(String(r.full_name), headers);
+          if (latestRelease) maturity = "ready";
+        }
+        collected.push({
+          id: String(r.full_name),
+          fullName: String(r.full_name),
+          name: String(r.name),
+          owner: String(r.owner?.login || user),
+          url: String(r.html_url),
+          description: String(r.description || ""),
+          summaryRu: "",
+          hookIdea: "",
+          language: String(r.language || ""),
+          stars: Number(r.stargazers_count || 0),
+          forks: Number(r.forks_count || 0),
+          topics,
+          createdAt: String(r.created_at || ""),
+          pushedAt: String(r.pushed_at || ""),
+          latestRelease,
+          maturity,
+          source: "radar-fetch",
+          score: 0,
+        });
+      }
+    } catch {
+      // ignore per-user network error
+    }
+  }
+
+  collected.sort((a, b) => b.pushedAt.localeCompare(a.pushedAt));
+  return { items: collected, updatedAt: new Date().toISOString() };
+}
+
+export function openExternalUrl(url: string): Promise<{ ok: boolean; error: string }> {
+  if (!/^https?:\/\//i.test(url)) {
+    return Promise.resolve({ ok: false, error: "Invalid URL" });
+  }
+  return new Promise((resolve) => {
+    const cmd = process.platform === "win32" ? "cmd.exe" : process.platform === "darwin" ? "open" : "xdg-open";
+    const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+    execFile(cmd, args, { windowsHide: true, timeout: 8_000 }, (err) => {
+      if (err) resolve({ ok: false, error: err.message });
+      else resolve({ ok: true, error: "" });
+    });
+  });
+}
+
+export async function startRadarChat(input: {
+  fullName: string;
+  url: string;
+  stars?: number;
+  language?: string;
+  description?: string;
+  summaryRu?: string;
+  releaseTag?: string;
+  releaseUrl?: string;
+  projectId?: string;
+}): Promise<{ ok: boolean; threadId: string; error: string }> {
+  const promptLines = [
+    `Analyze this repository from GitHub Radar: **${input.fullName}** (${input.url})`,
+    `★ ${input.stars ?? 0}${input.language ? ` · ${input.language}` : ""}${input.releaseTag ? ` · release ${input.releaseTag}` : " · early prototype"}`,
+    input.summaryRu || input.description ? `Description: ${input.summaryRu || input.description}` : "",
+    input.releaseUrl ? `Release: ${input.releaseUrl}` : "",
+    "",
+    "Please cover:",
+    "1) Key ideas/mechanics worth borrowing or forking",
+    "2) Whether it is ready to try/install and any caveats",
+    "3) A short pitch/hook if sharing this project with others",
+  ].filter(Boolean);
+
+  const tmpPromptPath = path.join(os.tmpdir(), `bb-radar-prompt-${Date.now()}.txt`);
+  await writeFile(tmpPromptPath, promptLines.join("\n"), "utf8");
+
+  const { cmd, prefixArgs } = resolveBbCmd();
+  const project =
+    input.projectId && /^[a-zA-Z0-9_-]+$/.test(input.projectId) ? input.projectId : "proj_personal";
+  const title = `Radar: ${input.fullName}`.slice(0, 72);
+
+  return new Promise((resolve) => {
+    execFile(
+      cmd,
+      [
+        ...prefixArgs,
+        "thread",
+        "spawn",
+        "--project",
+        project,
+        "--title",
+        title,
+        "--prompt-file",
+        tmpPromptPath,
+        "--json",
+      ],
+      { timeout: 25_000, maxBuffer: 1024 * 1024, windowsHide: true },
+      async (error, stdout, stderr) => {
+        try {
+          await unlink(tmpPromptPath);
+        } catch {}
+        if (error) {
+          resolve({
+            ok: false,
+            threadId: "",
+            error: String(stderr || error.message || "Failed to spawn thread").trim(),
+          });
+          return;
+        }
+        try {
+          const text = String(stdout ?? "");
+          const idx = text.indexOf("{");
+          const parsed = JSON.parse(idx >= 0 ? text.slice(idx) : text);
+          if (parsed?.id) {
+            resolve({ ok: true, threadId: String(parsed.id), error: "" });
+          } else {
+            resolve({ ok: false, threadId: "", error: parsed?.error?.message || "No thread ID returned" });
+          }
+        } catch (err) {
+          resolve({ ok: false, threadId: "", error: String(err) });
+        }
+      },
+    );
+  });
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/**
+ * Posts a formatted repository card to Telegram using Blind Vault zero-knowledge runner
+ * (`bb blind-vault run --with <KEY> -- node -e ...`). Never reads raw tokens!
+ */
+export async function postToTelegramViaBlindVault(input: {
+  fullName: string;
+  url: string;
+  stars?: number;
+  language?: string;
+  description?: string;
+  summaryRu?: string;
+  hookIdea?: string;
+  releaseTag?: string;
+  releaseUrl?: string;
+  hasInstaller?: boolean;
+}): Promise<{ ok: boolean; channel: string; messageId: number; error: string }> {
+  const cfg = await loadConfig();
+  const channel = cfg.telegramChannel.trim();
+  const vaultKey = cfg.telegramVaultKey.trim();
+
+  if (!channel || !vaultKey) {
+    return {
+      ok: false,
+      channel: channel || "",
+      messageId: 0,
+      error: "Configure Telegram channel & Blind Vault key name in GitHub Radar Settings first.",
+    };
+  }
+
+  const lines: string[] = [
+    `🔥 <b>${escapeHtml(input.fullName)}</b>  (★ ${input.stars ?? 0}${input.language ? ` · ${escapeHtml(input.language)}` : ""})`,
+    input.releaseTag
+      ? `📦 Release: <code>${escapeHtml(input.releaseTag)}</code>${input.hasInstaller ? " · installer available" : ""}`
+      : "🧪 Early prototype / idea",
+    "",
+    escapeHtml(input.summaryRu || input.description || ""),
+  ];
+  if (input.hookIdea) {
+    lines.push("", `🎬 <i>${escapeHtml(input.hookIdea)}</i>`);
+  }
+  lines.push("", `🔗 <a href="${escapeHtml(input.url)}">GitHub</a>`);
+  if (input.releaseUrl) {
+    lines.push(`⬇️ <a href="${escapeHtml(input.releaseUrl)}">Latest Release</a>`);
+  }
+  lines.push("", `#opensource #github ${channel.startsWith("@") ? channel : ""}`.trim());
+
+  const tmpText = path.join(os.tmpdir(), `bb-radar-tg-${Date.now()}.html`);
+  await writeFile(tmpText, lines.join("\n"), "utf8");
+
+  const nodeCode = `
+const fs = require("fs");
+const token = process.env[${JSON.stringify(vaultKey)}] || "";
+if (!token) { console.log(JSON.stringify({ ok: false, error: "Secret env missing" })); process.exit(1); }
+const text = fs.readFileSync(${JSON.stringify(tmpText)}, "utf8");
+fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ chat_id: ${JSON.stringify(channel)}, text, parse_mode: "HTML" })
+}).then(r => r.json()).then(j => {
+  if (j.ok) console.log(JSON.stringify({ ok: true, messageId: j.result?.message_id || 0 }));
+  else { console.log(JSON.stringify({ ok: false, error: j.description || "Telegram error" })); process.exit(1); }
+}).catch(e => { console.log(JSON.stringify({ ok: false, error: String(e) })); process.exit(1); });
+`;
+  const tmpScript = path.join(os.tmpdir(), `bb-radar-tg-${Date.now()}.cjs`);
+  await writeFile(tmpScript, nodeCode, "utf8");
+
+  const { cmd, prefixArgs } = resolveBbCmd();
+  return new Promise((resolve) => {
+    execFile(
+      cmd,
+      [...prefixArgs, "blind-vault", "run", "--with", vaultKey, "--", process.execPath, tmpScript],
+      { timeout: 25_000, maxBuffer: 512 * 1024, windowsHide: true },
+      async (error, stdout, stderr) => {
+        try {
+          await unlink(tmpText);
+          await unlink(tmpScript);
+        } catch {}
+        const raw = String(stdout ?? "").trim();
+        try {
+          const idx = raw.indexOf("{");
+          const parsed = JSON.parse(idx >= 0 ? raw.slice(idx) : raw);
+          if (parsed?.ok) {
+            resolve({ ok: true, channel, messageId: Number(parsed.messageId || 0), error: "" });
+            return;
+          }
+          resolve({
+            ok: false,
+            channel,
+            messageId: 0,
+            error: String(parsed?.error || stderr || error?.message || "Telegram send failed"),
+          });
+        } catch {
+          resolve({
+            ok: false,
+            channel,
+            messageId: 0,
+            error: String(stderr || raw || error?.message || "Telegram send failed"),
+          });
+        }
+      },
+    );
+  });
+}
