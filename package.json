@@ -32,9 +32,9 @@
   "bbMarketplace": {
     "category": "utilities",
     "screenshots": [
-      "screenshots/radar-grid.jpg",
-      "screenshots/radar-settings.jpg",
-      "screenshots/radar-watched.jpg"
+      "./screenshots/radar-grid.jpg",
+      "./screenshots/radar-settings.jpg",
+      "./screenshots/radar-watched.jpg"
     ]
   },
   "dependencies": {
