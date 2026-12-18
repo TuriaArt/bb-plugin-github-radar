@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-github-radar",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "author": "TuriaArt",
   "repository": {
@@ -30,7 +30,12 @@
     "app": "./app.tsx"
   },
   "bbMarketplace": {
-    "category": "utilities"
+    "category": "utilities",
+    "screenshots": [
+      "screenshots/radar-grid.jpg",
+      "screenshots/radar-settings.jpg",
+      "screenshots/radar-watched.jpg"
+    ]
   },
   "dependencies": {
     "@radix-ui/react-checkbox": "^1.4.2",
