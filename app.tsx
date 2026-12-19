@@ -513,9 +513,10 @@ function GitHubRadarView({
               variant="outline"
               size="sm"
               className="h-7 px-2 text-xs"
-              onClick={() => setExpanded((v) => !v)}
+              title={IS_RU ? "Открыть на всю страницу" : "Open full page"}
+              onClick={() => navigate.toPluginPanel("github-radar")}
             >
-              {expanded ? "✕" : "⤢"}
+              ⤢
             </Button>
           )}
         </div>
@@ -920,13 +921,35 @@ function GitHubRadarView({
       ? createPortal(
           <div
             onClick={(e) => e.stopPropagation()}
-            className="fixed z-[100001] flex w-60 flex-col gap-1 rounded-lg border border-border bg-popover p-1.5 text-xs text-foreground shadow-2xl"
             style={{
+              position: "fixed",
               left: Math.min(ctxMenu.x, window.innerWidth - 250),
               top: Math.min(ctxMenu.y, window.innerHeight - 200),
+              zIndex: 100001,
+              width: 242,
+              padding: 6,
+              borderRadius: 10,
+              border: "1px solid var(--border)",
+              background: "var(--popover, var(--background, #141816))",
+              boxShadow: "0 14px 40px rgba(0,0,0,0.55)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 3,
+              fontSize: 12,
+              color: "var(--foreground)",
             }}
           >
-            <div className="truncate border-b border-border px-2 py-1 text-[10px] text-muted-foreground">
+            <div
+              style={{
+                fontSize: 10.5,
+                color: "var(--muted-foreground)",
+                padding: "2px 6px 4px",
+                borderBottom: "1px solid var(--border)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
               {ctxMenu.item.fullName}
             </div>
             {config.telegramChannel && config.telegramVaultKey && (
@@ -937,7 +960,16 @@ function GitHubRadarView({
                   setCtxMenu(null);
                   void handlePostTelegram(it, false);
                 }}
-                className="cursor-pointer rounded bg-sky-500/15 px-2 py-1.5 text-left font-semibold text-sky-400"
+                style={{
+                  border: "none",
+                  background: "rgba(42,171,238,0.16)",
+                  color: "#2aabee",
+                  borderRadius: 6,
+                  padding: "6px 8px",
+                  textAlign: "left",
+                  cursor: "pointer",
+                  fontWeight: 600,
+                }}
               >
                 {T.postToChannel} ({config.telegramChannel})
               </button>
@@ -949,7 +981,15 @@ function GitHubRadarView({
                 setCtxMenu(null);
                 void handlePostTelegram(it, true);
               }}
-              className="cursor-pointer rounded px-2 py-1.5 text-left hover:bg-secondary"
+              style={{
+                border: "none",
+                background: "transparent",
+                color: "var(--foreground)",
+                borderRadius: 6,
+                padding: "6px 8px",
+                textAlign: "left",
+                cursor: "pointer",
+              }}
             >
               {T.shareManual}
             </button>
@@ -960,7 +1000,15 @@ function GitHubRadarView({
                 setCtxMenu(null);
                 void handleStartChat(it);
               }}
-              className="cursor-pointer rounded px-2 py-1.5 text-left hover:bg-secondary"
+              style={{
+                border: "none",
+                background: "transparent",
+                color: "var(--foreground)",
+                borderRadius: 6,
+                padding: "6px 8px",
+                textAlign: "left",
+                cursor: "pointer",
+              }}
             >
               {T.discussChat}
             </button>
@@ -971,7 +1019,15 @@ function GitHubRadarView({
                 setCtxMenu(null);
                 void handleOpen(it.url);
               }}
-              className="cursor-pointer rounded px-2 py-1.5 text-left text-muted-foreground hover:bg-secondary"
+              style={{
+                border: "none",
+                background: "transparent",
+                color: "var(--muted-foreground)",
+                borderRadius: 6,
+                padding: "6px 8px",
+                textAlign: "left",
+                cursor: "pointer",
+              }}
             >
               {T.openGithub}
             </button>
@@ -979,33 +1035,6 @@ function GitHubRadarView({
           document.body,
         )
       : null;
-
-  if (compact && expanded && typeof document !== "undefined") {
-    return (
-      <>
-        <div className="flex h-full flex-col items-center justify-center gap-2 p-3 text-center text-xs text-muted-foreground">
-          <span>GitHub Radar</span>
-          <Button type="button" variant="outline" size="sm" onClick={() => setExpanded(false)}>
-            ✕
-          </Button>
-        </div>
-        {createPortal(
-          <div
-            className="fixed inset-0 z-[99999] flex items-center justify-center bg-black/70 p-5 backdrop-blur-sm"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setExpanded(false);
-            }}
-          >
-            <div className="h-[90vh] w-[min(1180px,94vw)] overflow-hidden rounded-xl border border-border bg-background shadow-2xl">
-              {inner}
-            </div>
-          </div>,
-          document.body,
-        )}
-        {ctxPortal}
-      </>
-    );
-  }
 
   return (
     <>

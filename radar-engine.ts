@@ -364,12 +364,35 @@ async function fetchLatestRelease(
   }
 }
 
-export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeedFile; error: string }> {
-  const [cfg, taste] = await Promise.all([loadConfig(), loadTasteProfile()]);
+function resolveGhToken(): Promise<string> {
+  if (process.env.GH_TOKEN) return Promise.resolve(process.env.GH_TOKEN.trim());
+  if (process.env.GITHUB_TOKEN) return Promise.resolve(process.env.GITHUB_TOKEN.trim());
+  return new Promise((resolve) => {
+    execFile("gh", ["auth", "token"], { timeout: 3_000, windowsHide: true }, (err, stdout) => {
+      if (err) resolve("");
+      else resolve(String(stdout ?? "").trim());
+    });
+  });
+}
+
+async function buildGithubHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "bb-plugin-github-radar/0.1.0",
+    "User-Agent": "bb-plugin-github-radar/0.1.2",
   };
+  const token = await resolveGhToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeedFile; error: string }> {
+  const [cfg, taste, headers] = await Promise.all([
+    loadConfig(),
+    loadTasteProfile(),
+    buildGithubHeaders(),
+  ]);
 
   const sinceDate = new Date(Date.now() - cfg.days * 86_400_000).toISOString().slice(0, 10);
   const starRange = `${cfg.minStars}..${Math.max(cfg.minStars, cfg.maxStars)}`;
@@ -478,6 +501,16 @@ export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeed
       if (enriched.length >= cfg.limit) break;
     }
 
+    if (enriched.length === 0) {
+      const existing = await loadRadarFeed();
+      return {
+        ok: false,
+        feed: existing,
+        error:
+          "No repositories matched current filters (or GitHub rate limit reached). Try relaxing filters in Settings.",
+      };
+    }
+
     const feed: RadarFeedFile = {
       updatedAt: new Date().toISOString(),
       mode: "radar-fetch",
@@ -501,10 +534,7 @@ export async function fetchWatchedUsersRepos(): Promise<{ items: RadarItem[]; up
   if (cfg.watchedUsers.length === 0) {
     return { items: [], updatedAt: new Date().toISOString() };
   }
-  const headers: Record<string, string> = {
-    Accept: "application/vnd.github+json",
-    "User-Agent": "bb-plugin-github-radar/0.1.0",
-  };
+  const headers = await buildGithubHeaders();
   const collected: RadarItem[] = [];
 
   for (const user of cfg.watchedUsers) {
