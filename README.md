@@ -32,6 +32,12 @@ Spot promising open-source projects **before they go viral** — tailored to you
 bb plugin install git:https://github.com/TuriaArt/bb-plugin-github-radar.git
 ```
 
+## Update Safety Rules (GG / BB Desktop)
+
+- Never hardcode `Programs\bb\...\bb.cmd` or `Programs\GG\...\bb.cmd`. Always resolve the CLI via `resolveBbCmd()` (`BB_CLI` → `Programs\GG` → `Programs\bb` → `PATH`).
+- Keep Telegram publishing zero-knowledge via `blind-vault` (`SVOYAGENT`), and keep all local fixes committed and pushed so `bb plugin update github-radar` stays in sync.
+- Remember: image attachments require a vision-capable model in chat; the plugin's **✈️ В канал** button sends text-only posts directly via `send.py`.
+
 ## License
 
 MIT © 2026 [TuriaArt](https://github.com/TuriaArt)
