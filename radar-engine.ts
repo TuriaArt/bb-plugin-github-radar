@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -118,20 +119,31 @@ function normalizeReaction(r: string): "save" | "fork" | "skip" {
 
 function resolveBbCmd(): { cmd: string; prefixArgs: string[] } {
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-  const bbCmd = path.join(
-    localAppData,
-    "Programs",
-    "bb",
-    "resources",
-    "app.asar.unpacked",
-    "node_modules",
-    "bb-app",
-    "host-daemon",
-    "dist",
-    "bb.cmd",
-  );
+  const envCli = process.env.BB_CLI?.trim();
+  const candidates: string[] = [];
+  if (envCli) {
+    if (!envCli.toLowerCase().endsWith(".cmd")) candidates.push(`${envCli}.cmd`);
+    candidates.push(envCli);
+  }
+  for (const appDir of ["GG", "bb"]) {
+    candidates.push(
+      path.join(
+        localAppData,
+        "Programs",
+        appDir,
+        "resources",
+        "app.asar.unpacked",
+        "node_modules",
+        "bb-app",
+        "host-daemon",
+        "dist",
+        "bb.cmd",
+      ),
+    );
+  }
+  const bbCmd = candidates.find((p) => existsSync(p));
   if (process.platform === "win32") {
-    return { cmd: "cmd.exe", prefixArgs: ["/c", bbCmd] };
+    return bbCmd ? { cmd: "cmd.exe", prefixArgs: ["/c", bbCmd] } : { cmd: "bb", prefixArgs: [] };
   }
   return { cmd: "bb", prefixArgs: [] };
 }
