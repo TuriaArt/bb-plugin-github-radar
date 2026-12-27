@@ -134,6 +134,8 @@ function GitHubRadarView({
     saveLabel: "",
     telegramChannel: "",
     telegramVaultKey: "",
+    telegramBotToken: "",
+    hasTelegramBotToken: false,
   });
   const [feed, setFeed] = useState<RadarFeedFile>({ updatedAt: "", mode: "empty", items: [] });
   const [watched, setWatched] = useState<RadarItem[]>([]);
@@ -172,6 +174,8 @@ function GitHubRadarView({
     saveLabel: "",
     telegramChannel: "",
     telegramVaultKey: "",
+    telegramBotToken: "",
+    clearTelegramBotToken: false,
   });
 
   const showToast = (msg: string) => {
@@ -194,6 +198,8 @@ function GitHubRadarView({
       saveLabel: c.saveLabel || "",
       telegramChannel: c.telegramChannel || "",
       telegramVaultKey: c.telegramVaultKey || "",
+      telegramBotToken: "",
+      clearTelegramBotToken: false,
     });
   };
 
@@ -305,6 +311,8 @@ function GitHubRadarView({
         saveLabel: draft.saveLabel.trim(),
         telegramChannel: draft.telegramChannel.trim(),
         telegramVaultKey: draft.telegramVaultKey.trim(),
+        ...(draft.telegramBotToken.trim() ? { telegramBotToken: draft.telegramBotToken.trim() } : {}),
+        ...(draft.clearTelegramBotToken ? { clearTelegramBotToken: true } : {}),
       });
       setConfig(res.config as RadarConfig);
       showToast(T.savedToast);
@@ -359,7 +367,9 @@ function GitHubRadarView({
   };
 
   const handlePostTelegram = async (item: RadarItem, fallbackManual = false) => {
-    const canBot = Boolean(config.telegramChannel && config.telegramVaultKey) && !fallbackManual;
+    const canBot =
+      Boolean(config.telegramChannel && (config.hasTelegramBotToken || config.telegramVaultKey)) &&
+      !fallbackManual;
     if (canBot) {
       setPostingId(item.id);
       setError(null);
@@ -655,33 +665,69 @@ function GitHubRadarView({
           </div>
 
           <div className="space-y-2 rounded-lg border border-border bg-card p-3">
-            <div className="text-[11px] font-semibold">
-              {IS_RU ? "Telegram автопостинг (опционально, через Blind Vault)" : "Telegram Auto-Post (optional, via Blind Vault)"}
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[11px] font-semibold">
+                {IS_RU ? "Telegram автопостинг (опционально)" : "Telegram Auto-Post (optional)"}
+              </div>
+              {config.hasTelegramBotToken && !draft.clearTelegramBotToken && (
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] text-emerald-400">
+                    {IS_RU ? "✓ токен сохранён" : "✓ token saved"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setDraft({ ...draft, clearTelegramBotToken: true, telegramBotToken: "" })}
+                    className="text-[10px] text-muted-foreground underline hover:text-foreground"
+                  >
+                    {IS_RU ? "Очистить" : "Clear"}
+                  </button>
+                </div>
+              )}
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <label className="space-y-1">
                 <span className="text-[10px] text-muted-foreground">
-                  {IS_RU ? "Канал / chat_id (напр. @mychannel)" : "Channel / chat_id (e.g. @mychannel)"}
+                  {IS_RU ? "Канал / chat_id (@mychannel или -100...)" : "Channel / chat_id (@mychannel or -100...)"}
                 </span>
                 <Input
                   value={draft.telegramChannel}
                   onChange={(e) => setDraft({ ...draft, telegramChannel: e.target.value })}
-                  placeholder="@mychannel"
+                  placeholder="@mychannel или -1001234567890"
                   className="h-7 text-xs"
                 />
               </label>
               <label className="space-y-1">
                 <span className="text-[10px] text-muted-foreground">
-                  {IS_RU ? "Имя ключа бота в Blind Vault" : "Bot token key name in Blind Vault"}
+                  {IS_RU ? "Bot Token (прямая отправка)" : "Bot Token (direct send)"}
                 </span>
                 <Input
-                  value={draft.telegramVaultKey}
-                  onChange={(e) => setDraft({ ...draft, telegramVaultKey: e.target.value.toUpperCase() })}
-                  placeholder="TELEGRAM_BOT_TOKEN"
+                  type="password"
+                  value={draft.telegramBotToken}
+                  onChange={(e) =>
+                    setDraft({ ...draft, telegramBotToken: e.target.value, clearTelegramBotToken: false })
+                  }
+                  placeholder={
+                    config.hasTelegramBotToken && !draft.clearTelegramBotToken
+                      ? "•••••••• (оставьте пустым, чтобы сохранить)"
+                      : "123456:ABC-DEF..."
+                  }
                   className="h-7 font-mono text-xs"
                 />
               </label>
             </div>
+            <label className="block space-y-1">
+              <span className="text-[10px] text-muted-foreground">
+                {IS_RU
+                  ? "Или имя ключа бота в Blind Vault (если не задан Bot Token)"
+                  : "Or Blind Vault key name (if Bot Token is empty)"}
+              </span>
+              <Input
+                value={draft.telegramVaultKey}
+                onChange={(e) => setDraft({ ...draft, telegramVaultKey: e.target.value.toUpperCase() })}
+                placeholder="TELEGRAM_BOT_TOKEN"
+                className="h-7 font-mono text-xs"
+              />
+            </label>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -952,7 +998,7 @@ function GitHubRadarView({
             >
               {ctxMenu.item.fullName}
             </div>
-            {config.telegramChannel && config.telegramVaultKey && (
+            {config.telegramChannel && (config.hasTelegramBotToken || config.telegramVaultKey) && (
               <button
                 type="button"
                 onClick={() => {

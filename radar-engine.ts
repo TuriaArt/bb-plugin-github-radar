@@ -81,6 +81,8 @@ export interface RadarConfig {
   saveLabel: string;
   telegramChannel: string;
   telegramVaultKey: string;
+  telegramBotToken?: string;
+  hasTelegramBotToken?: boolean;
 }
 
 export const DEFAULT_RADAR_CONFIG: RadarConfig = {
@@ -97,6 +99,7 @@ export const DEFAULT_RADAR_CONFIG: RadarConfig = {
   saveLabel: "",
   telegramChannel: "",
   telegramVaultKey: "",
+  telegramBotToken: "",
 };
 
 const RADAR_DIR = path.join(os.homedir(), ".bb", "github-radar");
@@ -174,6 +177,7 @@ export async function loadConfig(): Promise<RadarConfig> {
       saveLabel: typeof p?.saveLabel === "string" ? p.saveLabel.trim() : "",
       telegramChannel: typeof p?.telegramChannel === "string" ? p.telegramChannel.trim() : "",
       telegramVaultKey: typeof p?.telegramVaultKey === "string" ? p.telegramVaultKey.trim() : "",
+      telegramBotToken: typeof p?.telegramBotToken === "string" ? p.telegramBotToken.trim() : "",
     };
   } catch {
     return { ...DEFAULT_RADAR_CONFIG };
@@ -192,7 +196,7 @@ export async function saveConfig(partial: Partial<RadarConfig>): Promise<RadarCo
     limit: Math.max(4, Math.min(40, Number(partial.limit ?? current.limit) || 18)),
   };
   await ensureDir();
-  await writeFile(CONFIG_PATH, JSON.stringify(merged, null, 2), "utf8");
+  await writeFile(CONFIG_PATH, JSON.stringify(merged, null, 2), { encoding: "utf8", mode: 0o600 });
   return merged;
 }
 
@@ -613,17 +617,30 @@ export function openExternalUrl(url: string): Promise<{ ok: boolean; error: stri
   });
 }
 
-export async function startRadarChat(input: {
-  fullName: string;
-  url: string;
-  stars?: number;
-  language?: string;
-  description?: string;
-  summaryRu?: string;
-  releaseTag?: string;
-  releaseUrl?: string;
-  projectId?: string;
-}): Promise<{ ok: boolean; threadId: string; error: string }> {
+export async function startRadarChat(
+  input: {
+    fullName: string;
+    url: string;
+    stars?: number;
+    language?: string;
+    description?: string;
+    summaryRu?: string;
+    releaseTag?: string;
+    releaseUrl?: string;
+    projectId?: string;
+  },
+  bbSdk?: {
+    projects?: { list(opts?: { includePersonal?: boolean }): Promise<Array<{ id: string }>> };
+    threads?: {
+      spawn(args: {
+        projectId: string;
+        environment: { type: "project-default" };
+        input: Array<{ type: "text"; text: string; mentions: [] }>;
+        title?: string;
+      }): Promise<{ id: string }>;
+    };
+  },
+): Promise<{ ok: boolean; threadId: string; error: string }> {
   const promptLines = [
     `Analyze this repository from GitHub Radar: **${input.fullName}** (${input.url})`,
     `★ ${input.stars ?? 0}${input.language ? ` · ${input.language}` : ""}${input.releaseTag ? ` · release ${input.releaseTag}` : " · early prototype"}`,
@@ -635,14 +652,51 @@ export async function startRadarChat(input: {
     "2) Whether it is ready to try/install and any caveats",
     "3) A short pitch/hook if sharing this project with others",
   ].filter(Boolean);
+  const promptText = promptLines.join("\n");
+  const title = `Radar: ${input.fullName}`.slice(0, 72);
+
+  // Preferred path: use native BB SDK directly (works on every OS and user account, no `spawn bb` ENOENT)
+  if (bbSdk?.threads?.spawn) {
+    try {
+      let targetProjectId =
+        input.projectId && /^[a-zA-Z0-9_-]+$/.test(input.projectId) ? input.projectId : "";
+      if (bbSdk.projects?.list) {
+        const projects = await bbSdk.projects.list({ includePersonal: true });
+        if (projects.length > 0) {
+          const exists = targetProjectId && projects.some((p) => p.id === targetProjectId);
+          if (!exists) {
+            targetProjectId = projects[0]!.id;
+          }
+        }
+      }
+      if (!targetProjectId) {
+        return { ok: false, threadId: "", error: "No available BB project found to start a chat." };
+      }
+      const spawned = await bbSdk.threads.spawn({
+        projectId: targetProjectId,
+        environment: { type: "project-default" },
+        input: [{ type: "text", text: promptText, mentions: [] }],
+        title,
+      });
+      if (spawned?.id) {
+        return { ok: true, threadId: String(spawned.id), error: "" };
+      }
+      return { ok: false, threadId: "", error: "No thread ID returned" };
+    } catch (err) {
+      return {
+        ok: false,
+        threadId: "",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
 
   const tmpPromptPath = path.join(os.tmpdir(), `bb-radar-prompt-${Date.now()}.txt`);
-  await writeFile(tmpPromptPath, promptLines.join("\n"), "utf8");
+  await writeFile(tmpPromptPath, promptText, "utf8");
 
   const { cmd, prefixArgs } = resolveBbCmd();
   const project =
     input.projectId && /^[a-zA-Z0-9_-]+$/.test(input.projectId) ? input.projectId : "proj_personal";
-  const title = `Radar: ${input.fullName}`.slice(0, 72);
 
   return new Promise((resolve) => {
     execFile(
@@ -711,14 +765,15 @@ export async function postToTelegramViaBlindVault(input: {
 }): Promise<{ ok: boolean; channel: string; messageId: number; error: string }> {
   const cfg = await loadConfig();
   const channel = cfg.telegramChannel.trim();
+  const directToken = (cfg.telegramBotToken || "").trim();
   const vaultKey = cfg.telegramVaultKey.trim();
 
-  if (!channel || !vaultKey) {
+  if (!channel || (!directToken && !vaultKey)) {
     return {
       ok: false,
       channel: channel || "",
       messageId: 0,
-      error: "Configure Telegram channel & Blind Vault key name in GitHub Radar Settings first.",
+      error: "Configure Telegram channel/chat_id and Bot Token (or Blind Vault key) in GitHub Radar Settings first.",
     };
   }
 
@@ -738,9 +793,42 @@ export async function postToTelegramViaBlindVault(input: {
     lines.push(`⬇️ <a href="${escapeHtml(input.releaseUrl)}">Latest Release</a>`);
   }
   lines.push("", `#opensource #github ${channel.startsWith("@") ? channel : ""}`.trim());
+  const htmlText = lines.join("\n");
+
+  // Direct Bot API mode (no Blind Vault required)
+  if (directToken) {
+    try {
+      const resp = await fetch(`https://api.telegram.org/bot${directToken}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: channel, text: htmlText, parse_mode: "HTML" }),
+      });
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        description?: string;
+        result?: { message_id?: number };
+      };
+      if (json?.ok) {
+        return { ok: true, channel, messageId: Number(json.result?.message_id || 0), error: "" };
+      }
+      return {
+        ok: false,
+        channel,
+        messageId: 0,
+        error: String(json?.description || `Telegram HTTP ${resp.status}`),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        channel,
+        messageId: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
 
   const tmpText = path.join(os.tmpdir(), `bb-radar-tg-${Date.now()}.html`);
-  await writeFile(tmpText, lines.join("\n"), "utf8");
+  await writeFile(tmpText, htmlText, "utf8");
 
   const nodeCode = `
 const fs = require("fs");

@@ -106,6 +106,12 @@ export default async function plugin(bb: BbPluginApi) {
     bb.realtime.publish(RADAR_CHANGED, { at: Date.now() });
   };
 
+  const toPublicConfig = (cfg: RadarConfig): RadarConfig => ({
+    ...cfg,
+    telegramBotToken: "",
+    hasTelegramBotToken: Boolean(cfg.telegramBotToken && cfg.telegramBotToken.trim()),
+  });
+
   bb.rpc.register(rpcContract, {
     radar_get_state: async () => {
       const [config, feed, taste] = await Promise.all([
@@ -113,12 +119,27 @@ export default async function plugin(bb: BbPluginApi) {
         loadRadarFeed(),
         loadTasteProfile(),
       ]);
-      return { config, feed, taste };
+      return { config: toPublicConfig(config), feed, taste };
     },
     radar_save_config: async (partial) => {
-      const config = await saveConfig(partial as Partial<RadarConfig>);
+      const incoming = { ...(partial as Record<string, unknown>) };
+      const clearToken = incoming.clearTelegramBotToken === true;
+      delete incoming.clearTelegramBotToken;
+      delete incoming.hasTelegramBotToken;
+      if (clearToken) {
+        incoming.telegramBotToken = "";
+      } else if (
+        typeof incoming.telegramBotToken !== "string" ||
+        !incoming.telegramBotToken.trim()
+      ) {
+        // Keep previously saved token when the field is left blank
+        delete incoming.telegramBotToken;
+      } else {
+        incoming.telegramBotToken = incoming.telegramBotToken.trim();
+      }
+      const config = await saveConfig(incoming as Partial<RadarConfig>);
       broadcast();
-      return { ok: true, config };
+      return { ok: true, config: toPublicConfig(config) };
     },
     radar_refresh: async () => {
       const res = await refreshRadarFeed();
@@ -137,7 +158,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true, taste };
     },
     radar_open_url: async ({ url }) => openExternalUrl(url),
-    radar_start_chat: async (input) => startRadarChat(input),
+    radar_start_chat: async (input) => startRadarChat(input, bb.sdk as any),
     radar_post_telegram: async (input) => postToTelegramViaBlindVault(input),
   });
 
