@@ -81,6 +81,7 @@ export interface RadarConfig {
   watchedUsers: string[];
   saveLabel: string;
   language: "auto" | "ru" | "en" | "es" | "de" | "fr" | "zh";
+  pinnedChatThreadId: string;
   telegramChannel: string;
   telegramVaultKey: string;
   telegramBotToken?: string;
@@ -101,6 +102,7 @@ export const DEFAULT_RADAR_CONFIG: RadarConfig = {
   watchedUsers: [],
   saveLabel: "",
   language: "auto",
+  pinnedChatThreadId: "",
   telegramChannel: "",
   telegramVaultKey: "",
   telegramBotToken: "",
@@ -185,6 +187,8 @@ export async function loadConfig(): Promise<RadarConfig> {
       language: ["auto", "ru", "en", "es", "de", "fr", "zh"].includes(p?.language)
         ? (p.language as RadarConfig["language"])
         : "auto",
+      pinnedChatThreadId:
+        typeof p?.pinnedChatThreadId === "string" ? p.pinnedChatThreadId.trim() : "",
       telegramChannel: typeof p?.telegramChannel === "string" ? p.telegramChannel.trim() : "",
       telegramVaultKey: typeof p?.telegramVaultKey === "string" ? p.telegramVaultKey.trim() : "",
       telegramBotToken: typeof p?.telegramBotToken === "string" ? p.telegramBotToken.trim() : "",
@@ -900,6 +904,11 @@ export async function startRadarChat(
         input: Array<{ type: "text"; text: string; mentions: [] }>;
         title?: string;
       }): Promise<{ id: string }>;
+      send?(args: {
+        threadId: string;
+        mode?: "auto" | "queue" | "steer";
+        input: Array<{ type: "text"; text: string; mentions: [] }>;
+      }): Promise<unknown>;
     };
   },
 ): Promise<{ ok: boolean; threadId: string; error: string }> {
@@ -960,6 +969,28 @@ export async function startRadarChat(
         ].filter(Boolean);
   const promptText = promptLines.join("\n");
   const title = `Radar: ${input.fullName}`.slice(0, 72);
+
+  // If a dedicated pinned chat thread is configured, append the repo card straight into it
+  const pinnedId = (cfg.pinnedChatThreadId || "").trim();
+  if (pinnedId && bbSdk?.threads?.send) {
+    try {
+      await bbSdk.threads.send({
+        threadId: pinnedId,
+        mode: "auto",
+        input: [{ type: "text", text: promptText, mentions: [] }],
+      });
+      return { ok: true, threadId: pinnedId, error: "" };
+    } catch (err) {
+      return {
+        ok: false,
+        threadId: "",
+        error:
+          err instanceof Error
+            ? `Pinned chat error: ${err.message}`
+            : `Pinned chat error: ${String(err)}`,
+      };
+    }
+  }
 
   // Preferred path: use native BB SDK directly (works on every OS and user account, no `spawn bb` ENOENT)
   if (bbSdk?.threads?.spawn) {
@@ -1047,6 +1078,57 @@ export async function startRadarChat(
       },
     );
   });
+}
+
+export async function createPinnedRadarThread(bbSdk?: {
+  projects?: { list(opts?: { includePersonal?: boolean }): Promise<Array<{ id: string }>> };
+  threads?: {
+    spawn(args: {
+      projectId: string;
+      environment: { type: "project-default" };
+      input: Array<{ type: "text"; text: string; mentions: [] }>;
+      title?: string;
+    }): Promise<{ id: string }>;
+  };
+}): Promise<{ ok: boolean; threadId: string; config: RadarConfig; error: string }> {
+  const cfg = await loadConfig();
+  if (!bbSdk?.threads?.spawn) {
+    return { ok: false, threadId: "", config: cfg, error: "BB SDK threads.spawn is unavailable." };
+  }
+  try {
+    let targetProjectId = "";
+    if (bbSdk.projects?.list) {
+      const projects = await bbSdk.projects.list({ includePersonal: true });
+      if (projects.length > 0) targetProjectId = projects[0]!.id;
+    }
+    if (!targetProjectId) {
+      return { ok: false, threadId: "", config: cfg, error: "No available BB project found." };
+    }
+    const lang = resolveTargetLang(cfg);
+    const title = "Open Source · GitHub Radar";
+    const intro =
+      lang === "ru"
+        ? "Это закреплённый чат для разбора open-source приложений из **GitHub Radar**. Все карточки по кнопке «В чат» будут прилетать сюда — здесь удобно обсуждать, как они работают, чем полезны и стоит ли их ставить или форкать."
+        : "This is your dedicated thread for analyzing open-source apps from **GitHub Radar**. Every repo sent via the Chat button will land here.";
+    const spawned = await bbSdk.threads.spawn({
+      projectId: targetProjectId,
+      environment: { type: "project-default" },
+      input: [{ type: "text", text: intro, mentions: [] }],
+      title,
+    });
+    if (!spawned?.id) {
+      return { ok: false, threadId: "", config: cfg, error: "No thread ID returned." };
+    }
+    const updated = await saveConfig({ pinnedChatThreadId: String(spawned.id) });
+    return { ok: true, threadId: String(spawned.id), config: updated, error: "" };
+  } catch (err) {
+    return {
+      ok: false,
+      threadId: "",
+      config: cfg,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 function escapeHtml(s: string): string {

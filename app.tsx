@@ -136,6 +136,7 @@ function GitHubRadarView({
     watchedUsers: [],
     saveLabel: "",
     language: "auto",
+    pinnedChatThreadId: "",
     telegramChannel: "",
     telegramVaultKey: "",
     telegramBotToken: "",
@@ -180,6 +181,7 @@ function GitHubRadarView({
     watchedUsers: "",
     saveLabel: "",
     language: "auto" as RadarConfig["language"],
+    pinnedChatThreadId: "",
     telegramChannel: "",
     telegramVaultKey: "",
     telegramBotToken: "",
@@ -206,6 +208,7 @@ function GitHubRadarView({
       watchedUsers: (c.watchedUsers || []).join(", "),
       saveLabel: c.saveLabel || "",
       language: c.language || "auto",
+      pinnedChatThreadId: c.pinnedChatThreadId || "",
       telegramChannel: c.telegramChannel || "",
       telegramVaultKey: c.telegramVaultKey || "",
       telegramBotToken: "",
@@ -337,6 +340,7 @@ function GitHubRadarView({
         watchedUsers: splitCsv(draft.watchedUsers),
         saveLabel: draft.saveLabel.trim(),
         language: draft.language,
+        pinnedChatThreadId: draft.pinnedChatThreadId.trim(),
         telegramChannel: draft.telegramChannel.trim(),
         telegramVaultKey: draft.telegramVaultKey.trim(),
         ...(draft.telegramBotToken.trim() ? { telegramBotToken: draft.telegramBotToken.trim() } : {}),
@@ -742,6 +746,55 @@ function GitHubRadarView({
                 className="h-7 text-xs"
               />
             </label>
+          </div>
+
+          <div className="space-y-2 rounded-lg border border-border bg-card p-3">
+            <div className="text-[11px] font-semibold">
+              {IS_RU ? "Закреплённый чат для кнопки «В чат»" : "Pinned thread for the Chat button"}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                value={draft.pinnedChatThreadId}
+                onChange={(e) => setDraft({ ...draft, pinnedChatThreadId: e.target.value })}
+                placeholder={
+                  IS_RU
+                    ? "ID треда (thr_...) — пусто = новый чат каждый раз"
+                    : "Thread ID (thr_...) — empty = new thread each time"
+                }
+                className="h-7 min-w-[200px] flex-1 font-mono text-xs"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                disabled={refreshing}
+                onClick={() => {
+                  setRefreshing(true);
+                  setError(null);
+                  rpc
+                    .call("radar_create_pinned_chat", null)
+                    .then((res) => {
+                      if (res.ok && res.threadId) {
+                        setConfig(res.config as RadarConfig);
+                        setDraft((d) => ({ ...d, pinnedChatThreadId: res.threadId }));
+                        showToast(
+                          IS_RU
+                            ? "Создан и закреплён чат «Open Source · GitHub Radar»"
+                            : "Created & pinned «Open Source · GitHub Radar»",
+                        );
+                        navigate.toThread(res.threadId);
+                      } else {
+                        setError(res.error || "Failed to create pinned chat");
+                      }
+                    })
+                    .catch((err) => setError(String(err)))
+                    .finally(() => setRefreshing(false));
+                }}
+              >
+                {IS_RU ? "Создать и закрепить" : "Create & pin chat"}
+              </Button>
+            </div>
           </div>
 
           <div className="space-y-2 rounded-lg border border-border bg-card p-3">

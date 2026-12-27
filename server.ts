@@ -3,6 +3,7 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  createPinnedRadarThread,
   fetchHypeRepos,
   fetchWatchedUsersRepos,
   loadConfig,
@@ -84,6 +85,10 @@ export const rpcContract = defineRpcContract({
       projectId: z.string().optional(),
     }),
     output: z.object({ ok: z.boolean(), threadId: z.string(), error: z.string() }),
+  },
+  radar_create_pinned_chat: {
+    input: z.null(),
+    output: z.object({ ok: z.boolean(), threadId: z.string(), config: z.any(), error: z.string() }),
   },
   radar_post_telegram: {
     input: z.object({
@@ -171,6 +176,11 @@ export default async function plugin(bb: BbPluginApi) {
     },
     radar_open_url: async ({ url }) => openExternalUrl(url),
     radar_start_chat: async (input) => startRadarChat(input, bb.sdk as any),
+    radar_create_pinned_chat: async () => {
+      const res = await createPinnedRadarThread(bb.sdk as any);
+      if (res.ok) broadcast();
+      return { ...res, config: toPublicConfig(res.config) };
+    },
     radar_post_telegram: async (input) => postToTelegramViaBlindVault(input),
   });
 
