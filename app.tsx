@@ -165,6 +165,14 @@ function GitHubRadarView({
   const [spawningId, setSpawningId] = useState<string | null>(null);
   const [postingId, setPostingId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; item: RadarItem } | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<{
+    currentVersion: string;
+    latestVersion: string;
+    updateAvailable: boolean;
+    releaseUrl: string;
+    error: string;
+  } | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   // Settings draft fields
   const [draft, setDraft] = useState({
@@ -861,6 +869,65 @@ function GitHubRadarView({
                 className="h-7 font-mono text-xs"
               />
             </label>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-semibold">
+                {IS_RU ? "Версия плагина:" : "Plugin version:"}
+              </span>
+              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                v{updateInfo?.currentVersion || "0.1.10"}
+              </span>
+              {updateInfo?.updateAvailable ? (
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-500">
+                  {IS_RU
+                    ? `Доступна v${updateInfo.latestVersion}`
+                    : `Update available: v${updateInfo.latestVersion}`}
+                </span>
+              ) : updateInfo && !updateInfo.error ? (
+                <span className="text-[10px] text-muted-foreground">
+                  {IS_RU ? "✓ Установлена последняя" : "✓ Up to date"}
+                </span>
+              ) : updateInfo?.error ? (
+                <span className="text-[10px] text-destructive">{updateInfo.error}</span>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2">
+              {updateInfo?.updateAvailable && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => void handleOpen(updateInfo.releaseUrl)}
+                >
+                  {IS_RU ? "Релиз ↗" : "Release ↗"}
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                disabled={checkingUpdate}
+                onClick={() => {
+                  setCheckingUpdate(true);
+                  rpc
+                    .call("radar_check_update", null)
+                    .then((res) => setUpdateInfo(res))
+                    .catch((err) => setError(String(err)))
+                    .finally(() => setCheckingUpdate(false));
+                }}
+              >
+                {checkingUpdate
+                  ? IS_RU
+                    ? "Проверяю..."
+                    : "Checking..."
+                  : IS_RU
+                    ? "Проверить обновление"
+                    : "Check updates"}
+              </Button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">

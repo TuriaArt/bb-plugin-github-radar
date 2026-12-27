@@ -1,6 +1,9 @@
 // bb-plugin-github-radar — Universal configurable GitHub discovery & taste-learning plugin for BB.
 
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
   createPinnedRadarThread,
@@ -89,6 +92,16 @@ export const rpcContract = defineRpcContract({
   radar_create_pinned_chat: {
     input: z.null(),
     output: z.object({ ok: z.boolean(), threadId: z.string(), config: z.any(), error: z.string() }),
+  },
+  radar_check_update: {
+    input: z.null(),
+    output: z.object({
+      currentVersion: z.string(),
+      latestVersion: z.string(),
+      updateAvailable: z.boolean(),
+      releaseUrl: z.string(),
+      error: z.string(),
+    }),
   },
   radar_post_telegram: {
     input: z.object({
@@ -180,6 +193,71 @@ export default async function plugin(bb: BbPluginApi) {
       const res = await createPinnedRadarThread(bb.sdk as any);
       if (res.ok) broadcast();
       return { ...res, config: toPublicConfig(res.config) };
+    },
+    radar_check_update: async () => {
+      let currentVersion = "0.1.10";
+      try {
+        const here = dirname(fileURLToPath(import.meta.url));
+        const pkgRaw = await readFile(join(here, "package.json"), "utf8");
+        const pkg = JSON.parse(pkgRaw) as { version?: string };
+        if (pkg.version) currentVersion = pkg.version;
+      } catch {
+        try {
+          const here = dirname(fileURLToPath(import.meta.url));
+          const pkgRaw = await readFile(join(here, "..", "package.json"), "utf8");
+          const pkg = JSON.parse(pkgRaw) as { version?: string };
+          if (pkg.version) currentVersion = pkg.version;
+        } catch {}
+      }
+      const isNewer = (latest: string, current: string) => {
+        const a = latest.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+        const b = current.replace(/^v/i, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+        for (let i = 0; i < Math.max(a.length, b.length); i++) {
+          const x = a[i] || 0;
+          const y = b[i] || 0;
+          if (x > y) return true;
+          if (x < y) return false;
+        }
+        return false;
+      };
+      try {
+        const resp = await fetch(
+          "https://api.github.com/repos/TuriaArt/bb-plugin-github-radar/releases/latest",
+          {
+            headers: {
+              Accept: "application/vnd.github+json",
+              "User-Agent": "bb-plugin-github-radar",
+            },
+          },
+        );
+        if (!resp.ok) {
+          return {
+            currentVersion,
+            latestVersion: currentVersion,
+            updateAvailable: false,
+            releaseUrl: "https://github.com/TuriaArt/bb-plugin-github-radar/releases",
+            error: `GitHub HTTP ${resp.status}`,
+          };
+        }
+        const rel = (await resp.json()) as { tag_name?: string; html_url?: string };
+        const latestVersion = String(rel.tag_name || currentVersion).replace(/^v/i, "");
+        return {
+          currentVersion,
+          latestVersion,
+          updateAvailable: isNewer(latestVersion, currentVersion),
+          releaseUrl:
+            rel.html_url || "https://github.com/TuriaArt/bb-plugin-github-radar/releases/latest",
+          error: "",
+        };
+      } catch (err) {
+        return {
+          currentVersion,
+          latestVersion: currentVersion,
+          updateAvailable: false,
+          releaseUrl: "https://github.com/TuriaArt/bb-plugin-github-radar/releases",
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
     },
     radar_post_telegram: async (input) => postToTelegramViaBlindVault(input),
   });
