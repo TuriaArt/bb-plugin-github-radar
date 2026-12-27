@@ -282,10 +282,14 @@ function GitHubRadarView({
   }, [ctxMenu]);
 
   const handleOpen = async (url: string) => {
+    if (/^https?:\/\//i.test(url)) {
+      const opened = window.open(url, "_blank", "noopener,noreferrer");
+      if (opened) return;
+    }
     try {
       await rpc.call("radar_open_url", { url });
     } catch {
-      window.open(url, "_blank", "noopener,noreferrer");
+      // ignore
     }
   };
 
