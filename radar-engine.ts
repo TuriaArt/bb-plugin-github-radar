@@ -111,6 +111,7 @@ const CONFIG_PATH = path.join(RADAR_DIR, "config.json");
 const FEED_PATH = path.join(RADAR_DIR, "feed.json");
 const TASTE_PATH = path.join(RADAR_DIR, "taste.json");
 const SEEN_PATH = path.join(RADAR_DIR, "seen.json");
+const TRANSLATIONS_PATH = path.join(RADAR_DIR, "translations.json");
 
 const DEFAULT_NOISE_RE =
   /(^(awesome-|dotfiles|leetcode|advent-of-code|homework|bootcamp|tutorial|cheatsheet|interview|roadmap|curated-list)|cheat|aimbot|wallhack|spoofer|skin-changer|crack|keygen)/i;
@@ -440,6 +441,118 @@ export async function resetSeenIds(): Promise<{ ok: boolean }> {
   return { ok: true };
 }
 
+function resolveTargetLang(cfg: RadarConfig): "ru" | "en" | "es" | "de" | "fr" | "zh" {
+  if (cfg.language && cfg.language !== "auto") return cfg.language;
+  const sysLocale =
+    typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().locale || "en" : "en";
+  if (/^ru\b/i.test(sysLocale)) return "ru";
+  if (/^es\b/i.test(sysLocale)) return "es";
+  if (/^de\b/i.test(sysLocale)) return "de";
+  if (/^fr\b/i.test(sysLocale)) return "fr";
+  if (/^zh\b/i.test(sysLocale)) return "zh";
+  return "en";
+}
+
+async function loadTranslationCache(): Promise<Record<string, string>> {
+  try {
+    const raw = (await readFile(TRANSLATIONS_PATH, "utf8")).replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveTranslationCache(cache: Record<string, string>): Promise<void> {
+  try {
+    const keys = Object.keys(cache);
+    const trimmed: Record<string, string> = {};
+    for (const k of keys.slice(-800)) {
+      trimmed[k] = cache[k]!;
+    }
+    await ensureDir();
+    await writeFile(TRANSLATIONS_PATH, JSON.stringify(trimmed, null, 2), "utf8");
+  } catch {
+    // ignore cache write errors
+  }
+}
+
+function needsTranslation(text: string, targetLang: string): boolean {
+  const clean = text.trim();
+  if (!clean) return false;
+  if (targetLang === "ru") {
+    const cyr = (clean.match(/[а-яёА-ЯЁ]/g) || []).length;
+    const latOrCjk = (clean.match(/[a-zA-Z\u4e00-\u9fff]/g) || []).length;
+    // Skip if already predominantly Russian
+    if (cyr > 10 && cyr >= latOrCjk) return false;
+    return true;
+  }
+  if (targetLang === "en") {
+    const nonAscii = (clean.match(/[\u0400-\u04ff\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+    return nonAscii > 2;
+  }
+  return true;
+}
+
+async function translateSingle(
+  text: string,
+  targetLang: string,
+  cache: Record<string, string>,
+): Promise<string> {
+  const clean = text.trim();
+  if (!needsTranslation(clean, targetLang)) return "";
+  const cacheKey = `${targetLang}:${clean.slice(0, 260)}`;
+  if (cache[cacheKey]) return cache[cacheKey]!;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    const url =
+      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(clean.slice(0, 600))}`;
+    const resp = await fetch(url, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!resp.ok) return "";
+    const json = (await resp.json()) as unknown[];
+    if (!Array.isArray(json?.[0])) return "";
+    const translated = (json[0] as unknown[][])
+      .map((part) => (Array.isArray(part) && typeof part[0] === "string" ? part[0] : ""))
+      .join("")
+      .trim();
+    if (translated && translated.toLowerCase() !== clean.toLowerCase()) {
+      cache[cacheKey] = translated;
+      return translated;
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
+async function translateItems(items: RadarItem[], cfg: RadarConfig): Promise<void> {
+  const targetLang = resolveTargetLang(cfg);
+  const targets = items.filter((it) => !it.summaryRu && it.description);
+  if (targets.length === 0) return;
+
+  const cache = await loadTranslationCache();
+  let changed = false;
+  const BATCH = 5;
+  for (let i = 0; i < targets.length; i += BATCH) {
+    const slice = targets.slice(i, i + BATCH);
+    await Promise.all(
+      slice.map(async (item) => {
+        const before = Object.keys(cache).length;
+        const translated = await translateSingle(item.description, targetLang, cache);
+        if (translated) {
+          item.summaryRu = translated;
+          if (Object.keys(cache).length !== before) changed = true;
+        }
+      }),
+    );
+  }
+  if (changed) {
+    await saveTranslationCache(cache);
+  }
+}
+
 /**
  * Extracts a normalized cluster key when a repo looks like a clone/alternative
  * of a trending product (e.g. "openSkydive", "open-skydive", "localdive", "opensky").
@@ -611,6 +724,9 @@ export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeed
       };
     }
 
+    // Translate descriptions to user's configured language (cached locally)
+    await translateItems(enriched, cfg);
+
     // Record newly shown repos so they don't repeat on future refreshes
     for (const item of enriched) {
       seenHistory.add(item.id);
@@ -682,6 +798,7 @@ export async function fetchHypeRepos(): Promise<{ items: RadarItem[]; updatedAt:
   const deduped = dedupeByTopicCluster(collected)
     .sort((a, b) => b.stars - a.stars)
     .slice(0, 18);
+  await translateItems(deduped, cfg);
   return { items: deduped, updatedAt: new Date().toISOString() };
 }
 
@@ -744,6 +861,7 @@ export async function fetchWatchedUsersRepos(): Promise<{ items: RadarItem[]; up
   }
 
   collected.sort((a, b) => b.pushedAt.localeCompare(a.pushedAt));
+  await translateItems(collected, cfg);
   return { items: collected, updatedAt: new Date().toISOString() };
 }
 
