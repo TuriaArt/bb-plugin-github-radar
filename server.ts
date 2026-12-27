@@ -3,6 +3,7 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  fetchHypeRepos,
   fetchWatchedUsersRepos,
   loadConfig,
   loadRadarFeed,
@@ -10,6 +11,7 @@ import {
   openExternalUrl,
   postToTelegramViaBlindVault,
   refreshRadarFeed,
+  resetSeenIds,
   resetTasteProfile,
   saveConfig,
   setRadarReaction,
@@ -43,6 +45,14 @@ export const rpcContract = defineRpcContract({
   radar_watched_repos: {
     input: z.null(),
     output: z.object({ items: z.array(z.any()), updatedAt: z.string() }),
+  },
+  radar_hype_repos: {
+    input: z.null(),
+    output: z.object({ items: z.array(z.any()), updatedAt: z.string() }),
+  },
+  radar_reset_seen: {
+    input: z.null(),
+    output: z.object({ ok: z.boolean() }),
   },
   radar_react: {
     input: z.object({
@@ -147,6 +157,8 @@ export default async function plugin(bb: BbPluginApi) {
       return res;
     },
     radar_watched_repos: async () => fetchWatchedUsersRepos(),
+    radar_hype_repos: async () => fetchHypeRepos(),
+    radar_reset_seen: async () => resetSeenIds(),
     radar_react: async (input) => {
       const res = await setRadarReaction(input);
       broadcast();

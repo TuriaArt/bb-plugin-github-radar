@@ -75,6 +75,7 @@ export interface RadarConfig {
   limit: number;
   sortBy: RadarSortBy;
   onlyWithRelease: boolean;
+  hideSeen: boolean;
   includeTopics: string[];
   excludeTopics: string[];
   watchedUsers: string[];
@@ -89,11 +90,12 @@ export interface RadarConfig {
 export const DEFAULT_RADAR_CONFIG: RadarConfig = {
   days: 14,
   minStars: 5,
-  maxStars: 3000,
+  maxStars: 1500,
   minForks: 0,
   limit: 18,
   sortBy: "taste",
   onlyWithRelease: false,
+  hideSeen: true,
   includeTopics: [],
   excludeTopics: [],
   watchedUsers: [],
@@ -108,6 +110,7 @@ const RADAR_DIR = path.join(os.homedir(), ".bb", "github-radar");
 const CONFIG_PATH = path.join(RADAR_DIR, "config.json");
 const FEED_PATH = path.join(RADAR_DIR, "feed.json");
 const TASTE_PATH = path.join(RADAR_DIR, "taste.json");
+const SEEN_PATH = path.join(RADAR_DIR, "seen.json");
 
 const DEFAULT_NOISE_RE =
   /(^(awesome-|dotfiles|leetcode|advent-of-code|homework|bootcamp|tutorial|cheatsheet|interview|roadmap|curated-list)|cheat|aimbot|wallhack|spoofer|skin-changer|crack|keygen)/i;
@@ -167,6 +170,7 @@ export async function loadConfig(): Promise<RadarConfig> {
         ? (p.sortBy as RadarSortBy)
         : "taste",
       onlyWithRelease: Boolean(p?.onlyWithRelease),
+      hideSeen: p?.hideSeen === undefined ? true : Boolean(p.hideSeen),
       includeTopics: Array.isArray(p?.includeTopics)
         ? p.includeTopics.map((x: unknown) => String(x).trim()).filter(Boolean)
         : [],
@@ -408,10 +412,77 @@ async function buildGithubHeaders(): Promise<Record<string, string>> {
   return headers;
 }
 
+async function loadSeenIds(): Promise<Set<string>> {
+  try {
+    const raw = (await readFile(SEEN_PATH, "utf8")).replace(/^\uFEFF/, "");
+    const arr = JSON.parse(raw);
+    return new Set(Array.isArray(arr) ? arr.map(String) : []);
+  } catch {
+    // Seed from existing feed once so already-displayed repos aren't immediately repeated
+    try {
+      const feed = await loadRadarFeed();
+      return new Set(feed.items.map((i) => i.id));
+    } catch {
+      return new Set();
+    }
+  }
+}
+
+async function saveSeenIds(ids: Set<string>): Promise<void> {
+  await ensureDir();
+  const trimmed = [...ids].slice(-600);
+  await writeFile(SEEN_PATH, JSON.stringify(trimmed, null, 2), "utf8");
+}
+
+export async function resetSeenIds(): Promise<{ ok: boolean }> {
+  await ensureDir();
+  await writeFile(SEEN_PATH, "[]", "utf8");
+  return { ok: true };
+}
+
+/**
+ * Extracts a normalized cluster key when a repo looks like a clone/alternative
+ * of a trending product (e.g. "openSkydive", "open-skydive", "localdive", "opensky").
+ * Keeps only the single highest-starred repo per cluster.
+ */
+function detectClusterKey(item: RadarItem): string {
+  const hay = `${item.name} ${item.description}`.toLowerCase();
+  const altMatch = hay.match(
+    /(?:alternative\s+to|clone\s+of|inspired\s+by|replacement\s+for)\s+(?:openai\s+|google\s+|microsoft\s+|meta\s+|apple\s+|anthropic\s+)?([a-z][a-z0-9-]{3,24})/i,
+  );
+  if (altMatch && altMatch[1]) {
+    return `alt:${altMatch[1].replace(/[^a-z0-9]/g, "")}`;
+  }
+  const cleanName = item.name.toLowerCase().replace(/^(open|local|star|my|mini|lite|free|nano)[-_]?/, "");
+  const normName = cleanName.replace(/[^a-z0-9]/g, "");
+  if (normName.length >= 5) {
+    return `name:${normName}`;
+  }
+  return `repo:${item.id.toLowerCase()}`;
+}
+
+function dedupeByTopicCluster(items: RadarItem[]): RadarItem[] {
+  const byCluster = new Map<string, RadarItem>();
+  for (const item of items) {
+    const key = detectClusterKey(item);
+    const prev = byCluster.get(key);
+    if (!prev) {
+      byCluster.set(key, item);
+      continue;
+    }
+    // Keep the strongest candidate (higher stars, then higher score)
+    if (item.stars > prev.stars || (item.stars === prev.stars && item.score > prev.score)) {
+      byCluster.set(key, item);
+    }
+  }
+  return [...byCluster.values()];
+}
+
 export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeedFile; error: string }> {
-  const [cfg, taste, headers] = await Promise.all([
+  const [cfg, taste, seenHistory, headers] = await Promise.all([
     loadConfig(),
     loadTasteProfile(),
+    loadSeenIds(),
     buildGithubHeaders(),
   ]);
 
@@ -454,7 +525,8 @@ export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeed
       for (const r of items) {
         const id = String(r.full_name || "");
         if (!id || seen.has(id)) continue;
-        if (taste.reactions[id]?.reaction === "skip") continue;
+        if (taste.reactions[id]?.reaction) continue;
+        if (cfg.hideSeen && seenHistory.has(id)) continue;
         const desc = String(r.description || "").trim();
         if (desc.length < 12 || Number(r.size || 0) < 20) continue;
         if (DEFAULT_NOISE_RE.test(String(r.name || ""))) continue;
@@ -476,7 +548,10 @@ export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeed
         }
         if (r.homepage) score += 3;
         const stars = Number(r.stargazers_count || 0);
-        if (stars >= 8 && stars <= 300) score += 4;
+        // Favor genuinely fresh, low-star gems in the main Radar feed
+        if (stars <= 150) score += 8;
+        else if (stars <= 500) score += 3;
+        else if (stars > 1200) score -= 4;
 
         rawList.push({
           id,
@@ -501,7 +576,8 @@ export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeed
       }
     }
 
-    rawList.sort((a, b) => {
+    const dedupedList = dedupeByTopicCluster(rawList);
+    dedupedList.sort((a, b) => {
       if (cfg.sortBy === "stars") return b.stars - a.stars;
       if (cfg.sortBy === "forks") return b.forks - a.forks;
       if (cfg.sortBy === "updated") return b.pushedAt.localeCompare(a.pushedAt);
@@ -509,7 +585,10 @@ export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeed
       return b.pushedAt.localeCompare(a.pushedAt);
     });
 
-    const selected = rawList.slice(0, cfg.onlyWithRelease ? Math.min(rawList.length, cfg.limit * 2) : cfg.limit);
+    const selected = dedupedList.slice(
+      0,
+      cfg.onlyWithRelease ? Math.min(dedupedList.length, cfg.limit * 2) : cfg.limit,
+    );
     const enriched: RadarItem[] = [];
     for (const item of selected) {
       const rel = await fetchLatestRelease(item.fullName, headers);
@@ -528,9 +607,15 @@ export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeed
         ok: false,
         feed: existing,
         error:
-          "No repositories matched current filters (or GitHub rate limit reached). Try relaxing filters in Settings.",
+          "No new unique repositories matched current filters (try clearing seen history or relaxing filters in Settings).",
       };
     }
+
+    // Record newly shown repos so they don't repeat on future refreshes
+    for (const item of enriched) {
+      seenHistory.add(item.id);
+    }
+    await saveSeenIds(seenHistory);
 
     const feed: RadarFeedFile = {
       updatedAt: new Date().toISOString(),
@@ -550,6 +635,56 @@ export async function refreshRadarFeed(): Promise<{ ok: boolean; feed: RadarFeed
   }
 }
 
+export async function fetchHypeRepos(): Promise<{ items: RadarItem[]; updatedAt: string }> {
+  const [cfg, headers] = await Promise.all([loadConfig(), buildGithubHeaders()]);
+  const sinceDate = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
+  const excludeLower = cfg.excludeTopics.map((x) => x.toLowerCase());
+  const q = `created:>${sinceDate} stars:>=100 fork:false archived:false`;
+  const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=30`;
+  const collected: RadarItem[] = [];
+  try {
+    const resp = await fetch(url, { headers });
+    if (!resp.ok) {
+      return { items: [], updatedAt: new Date().toISOString() };
+    }
+    const data = (await resp.json()) as any;
+    const items = Array.isArray(data?.items) ? data.items : [];
+    for (const r of items) {
+      const id = String(r.full_name || "");
+      const desc = String(r.description || "").trim();
+      if (!id || desc.length < 10) continue;
+      if (DEFAULT_NOISE_RE.test(String(r.name || ""))) continue;
+      const topics: string[] = Array.isArray(r.topics) ? r.topics.map(String) : [];
+      const hay = `${id} ${desc} ${topics.join(" ")}`.toLowerCase();
+      if (excludeLower.some((ex) => ex && hay.includes(ex))) continue;
+      collected.push({
+        id,
+        fullName: id,
+        name: String(r.name || ""),
+        owner: String(r.owner?.login || ""),
+        url: String(r.html_url || ""),
+        description: desc,
+        summaryRu: "",
+        hookIdea: "",
+        language: String(r.language || ""),
+        stars: Number(r.stargazers_count || 0),
+        forks: Number(r.forks_count || 0),
+        topics,
+        createdAt: String(r.created_at || ""),
+        pushedAt: String(r.pushed_at || ""),
+        latestRelease: null,
+        maturity: "prototype",
+        source: "radar-fetch",
+        score: Number(r.stargazers_count || 0),
+      });
+    }
+  } catch {}
+  const deduped = dedupeByTopicCluster(collected)
+    .sort((a, b) => b.stars - a.stars)
+    .slice(0, 18);
+  return { items: deduped, updatedAt: new Date().toISOString() };
+}
+
 export async function fetchWatchedUsersRepos(): Promise<{ items: RadarItem[]; updatedAt: string }> {
   const cfg = await loadConfig();
   if (cfg.watchedUsers.length === 0) {
@@ -557,6 +692,7 @@ export async function fetchWatchedUsersRepos(): Promise<{ items: RadarItem[]; up
   }
   const headers = await buildGithubHeaders();
   const collected: RadarItem[] = [];
+  const seenWatched = new Set<string>();
 
   for (const user of cfg.watchedUsers) {
     try {
@@ -569,6 +705,9 @@ export async function fetchWatchedUsersRepos(): Promise<{ items: RadarItem[]; up
       if (!Array.isArray(repos)) continue;
       let relChecked = 0;
       for (const r of repos) {
+        const rid = String(r.full_name || "");
+        if (!rid || seenWatched.has(rid)) continue;
+        seenWatched.add(rid);
         const topics: string[] = Array.isArray(r.topics) ? r.topics.map(String) : [];
         if (r.fork && !topics.includes("fork")) topics.unshift("fork");
         let latestRelease: RadarRelease | null = null;

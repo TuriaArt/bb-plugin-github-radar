@@ -16,7 +16,7 @@ import type {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
-type RadarTab = "radar" | "watched" | "save" | "fork" | "all" | "settings";
+type RadarTab = "radar" | "hype" | "watched" | "save" | "fork" | "all" | "settings";
 type QuickFilter = "all" | "ready" | "prototype" | "low-stars";
 
 const IS_RU =
@@ -25,6 +25,7 @@ const IS_RU =
 const T = IS_RU
   ? {
       radar: "Радар",
+      hype: "🔥 На хайпе",
       watched: "👤 Свои",
       defaultSave: "В контент",
       fork: "🔧 Механика",
@@ -62,6 +63,7 @@ const T = IS_RU
     }
   : {
       radar: "Radar",
+      hype: "🔥 Trending",
       watched: "👤 Watched",
       defaultSave: "Content",
       fork: "🔧 Fork / Idea",
@@ -128,6 +130,7 @@ function GitHubRadarView({
     limit: 18,
     sortBy: "taste",
     onlyWithRelease: false,
+    hideSeen: true,
     includeTopics: [],
     excludeTopics: [],
     watchedUsers: [],
@@ -140,6 +143,8 @@ function GitHubRadarView({
   });
   const [feed, setFeed] = useState<RadarFeedFile>({ updatedAt: "", mode: "empty", items: [] });
   const [watched, setWatched] = useState<RadarItem[]>([]);
+  const [hype, setHype] = useState<RadarItem[]>([]);
+  const [hypeLoaded, setHypeLoaded] = useState(false);
   const [taste, setTaste] = useState<RadarTasteProfile>({
     updatedAt: "",
     reactions: {},
@@ -169,6 +174,7 @@ function GitHubRadarView({
     limit: "18",
     sortBy: "taste" as RadarConfig["sortBy"],
     onlyWithRelease: false,
+    hideSeen: true,
     includeTopics: "",
     excludeTopics: "",
     watchedUsers: "",
@@ -194,6 +200,7 @@ function GitHubRadarView({
       limit: String(c.limit),
       sortBy: c.sortBy,
       onlyWithRelease: Boolean(c.onlyWithRelease),
+      hideSeen: c.hideSeen === undefined ? true : Boolean(c.hideSeen),
       includeTopics: (c.includeTopics || []).join(", "),
       excludeTopics: (c.excludeTopics || []).join(", "),
       watchedUsers: (c.watchedUsers || []).join(", "),
@@ -210,6 +217,16 @@ function GitHubRadarView({
     try {
       const res = await rpc.call("radar_watched_repos", null);
       if (Array.isArray(res?.items)) setWatched(res.items as RadarItem[]);
+    } catch {
+      // ignore transient errors
+    }
+  }, [rpc]);
+
+  const loadHype = useCallback(async () => {
+    try {
+      const res = await rpc.call("radar_hype_repos", null);
+      if (Array.isArray(res?.items)) setHype(res.items as RadarItem[]);
+      setHypeLoaded(true);
     } catch {
       // ignore transient errors
     }
@@ -278,6 +295,8 @@ function GitHubRadarView({
     try {
       if (tab === "watched") {
         await loadWatched();
+      } else if (tab === "hype") {
+        await loadHype();
       } else {
         const res = await rpc.call("radar_refresh", null);
         setFeed(res.feed as RadarFeedFile);
@@ -308,6 +327,7 @@ function GitHubRadarView({
         limit: Number(draft.limit) || 18,
         sortBy: draft.sortBy,
         onlyWithRelease: draft.onlyWithRelease,
+        hideSeen: draft.hideSeen,
         includeTopics: splitCsv(draft.includeTopics),
         excludeTopics: splitCsv(draft.excludeTopics),
         watchedUsers: splitCsv(draft.watchedUsers),
@@ -434,8 +454,10 @@ function GitHubRadarView({
     let base: RadarItem[] = [];
     if (tab === "watched") {
       base = watched;
+    } else if (tab === "hype") {
+      base = hype;
     } else if (tab === "save" || tab === "fork") {
-      const map = new Map([...feed.items, ...watched].map((i) => [i.id, i]));
+      const map = new Map([...feed.items, ...watched, ...hype].map((i) => [i.id, i]));
       base = Object.entries(taste.reactions)
         .filter(([, r]) => r.reaction === tab)
         .sort((a, b) => (b[1].at || "").localeCompare(a[1].at || ""))
@@ -479,7 +501,7 @@ function GitHubRadarView({
       const hay = `${item.fullName} ${item.summaryRu} ${item.description} ${item.language} ${item.topics.join(" ")}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [feed.items, watched, taste.reactions, tab, filter, query]);
+  }, [feed.items, watched, hype, taste.reactions, tab, filter, query]);
 
   const topTopics = useMemo(
     () =>
@@ -541,6 +563,7 @@ function GitHubRadarView({
         {(
           [
             { id: "radar", label: `${T.radar} (${counts.radar})` },
+            { id: "hype", label: hypeLoaded ? `${T.hype} (${hype.length})` : T.hype },
             { id: "watched", label: `${T.watched} (${watched.length})` },
             { id: "save", label: `🔖 ${saveLabel} (${counts.save})` },
             { id: "fork", label: `${T.fork} (${counts.fork})` },
@@ -551,7 +574,10 @@ function GitHubRadarView({
           <button
             key={t.id}
             type="button"
-            onClick={() => setTab(t.id)}
+            onClick={() => {
+              setTab(t.id);
+              if (t.id === "hype" && !hypeLoaded) void loadHype();
+            }}
             className="cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors"
             style={{
               borderColor: tab === t.id ? "#10b981" : "var(--border)",
@@ -642,6 +668,32 @@ function GitHubRadarView({
               />
               <span>{IS_RU ? "Показывать только проекты с готовыми релизами" : "Only show repositories with releases"}</span>
             </label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  checked={draft.hideSeen}
+                  onChange={(e) => setDraft({ ...draft, hideSeen: e.target.checked })}
+                />
+                <span>
+                  {IS_RU
+                    ? "Скрывать уже показанные и оценённые репозитории"
+                    : "Hide previously shown & reacted repositories"}
+                </span>
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  rpc
+                    .call("radar_reset_seen", null)
+                    .then(() => showToast(IS_RU ? "История показанных очищена" : "Seen history cleared"))
+                    .catch((err) => setError(String(err)));
+                }}
+                className="text-[10px] text-muted-foreground underline hover:text-foreground"
+              >
+                {IS_RU ? "Сбросить историю" : "Clear seen history"}
+              </button>
+            </div>
             <label className="block space-y-1">
               <span className="text-[10px] text-muted-foreground">
                 {IS_RU ? "Приоритетные темы / теги (через запятую, пусто = любые)" : "Include topics (comma-separated, empty = any)"}
