@@ -79,6 +79,7 @@ export interface RadarConfig {
   excludeTopics: string[];
   watchedUsers: string[];
   saveLabel: string;
+  language: "auto" | "ru" | "en" | "es" | "de" | "fr" | "zh";
   telegramChannel: string;
   telegramVaultKey: string;
   telegramBotToken?: string;
@@ -97,6 +98,7 @@ export const DEFAULT_RADAR_CONFIG: RadarConfig = {
   excludeTopics: [],
   watchedUsers: [],
   saveLabel: "",
+  language: "auto",
   telegramChannel: "",
   telegramVaultKey: "",
   telegramBotToken: "",
@@ -175,6 +177,9 @@ export async function loadConfig(): Promise<RadarConfig> {
         ? p.watchedUsers.map((x: unknown) => String(x).trim()).filter(Boolean)
         : [],
       saveLabel: typeof p?.saveLabel === "string" ? p.saveLabel.trim() : "",
+      language: ["auto", "ru", "en", "es", "de", "fr", "zh"].includes(p?.language)
+        ? (p.language as RadarConfig["language"])
+        : "auto",
       telegramChannel: typeof p?.telegramChannel === "string" ? p.telegramChannel.trim() : "",
       telegramVaultKey: typeof p?.telegramVaultKey === "string" ? p.telegramVaultKey.trim() : "",
       telegramBotToken: typeof p?.telegramBotToken === "string" ? p.telegramBotToken.trim() : "",
@@ -641,17 +646,61 @@ export async function startRadarChat(
     };
   },
 ): Promise<{ ok: boolean; threadId: string; error: string }> {
-  const promptLines = [
-    `Analyze this repository from GitHub Radar: **${input.fullName}** (${input.url})`,
-    `★ ${input.stars ?? 0}${input.language ? ` · ${input.language}` : ""}${input.releaseTag ? ` · release ${input.releaseTag}` : " · early prototype"}`,
-    input.summaryRu || input.description ? `Description: ${input.summaryRu || input.description}` : "",
-    input.releaseUrl ? `Release: ${input.releaseUrl}` : "",
-    "",
-    "Please cover:",
-    "1) Key ideas/mechanics worth borrowing or forking",
-    "2) Whether it is ready to try/install and any caveats",
-    "3) A short pitch/hook if sharing this project with others",
-  ].filter(Boolean);
+  const cfg = await loadConfig();
+  const sysLocale =
+    typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().locale || "en" : "en";
+  const resolvedLang =
+    cfg.language && cfg.language !== "auto"
+      ? cfg.language
+      : /^ru\b/i.test(sysLocale)
+        ? "ru"
+        : /^es\b/i.test(sysLocale)
+          ? "es"
+          : /^de\b/i.test(sysLocale)
+            ? "de"
+            : /^fr\b/i.test(sysLocale)
+              ? "fr"
+              : /^zh\b/i.test(sysLocale)
+                ? "zh"
+                : "en";
+
+  const langNames: Record<string, string> = {
+    ru: "Russian",
+    en: "English",
+    es: "Spanish",
+    de: "German",
+    fr: "French",
+    zh: "Chinese",
+  };
+
+  const promptLines =
+    resolvedLang === "ru"
+      ? [
+          `Разбери этот репозиторий из GitHub Radar: **${input.fullName}** (${input.url})`,
+          `★ ${input.stars ?? 0}${input.language ? ` · ${input.language}` : ""}${input.releaseTag ? ` · релиз ${input.releaseTag}` : " · ранний прототип"}`,
+          input.summaryRu || input.description
+            ? `Описание: ${input.summaryRu || input.description}`
+            : "",
+          input.releaseUrl ? `Релиз: ${input.releaseUrl}` : "",
+          "",
+          "Ответь на русском языке. Кратко разбери:",
+          "1) Ключевые идеи/механики, которые стоит позаимствовать или форкнуть",
+          "2) Готов ли проект к установке/тесту и какие есть нюансы",
+          "3) Короткий хук/описание, если делиться проектом с другими",
+        ].filter(Boolean)
+      : [
+          `Analyze this repository from GitHub Radar: **${input.fullName}** (${input.url})`,
+          `★ ${input.stars ?? 0}${input.language ? ` · ${input.language}` : ""}${input.releaseTag ? ` · release ${input.releaseTag}` : " · early prototype"}`,
+          input.summaryRu || input.description
+            ? `Description: ${input.summaryRu || input.description}`
+            : "",
+          input.releaseUrl ? `Release: ${input.releaseUrl}` : "",
+          "",
+          `Please respond in ${langNames[resolvedLang] || "English"} and cover:`,
+          "1) Key ideas/mechanics worth borrowing or forking",
+          "2) Whether it is ready to try/install and any caveats",
+          "3) A short pitch/hook if sharing this project with others",
+        ].filter(Boolean);
   const promptText = promptLines.join("\n");
   const title = `Radar: ${input.fullName}`.slice(0, 72);
 

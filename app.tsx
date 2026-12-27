@@ -132,6 +132,7 @@ function GitHubRadarView({
     excludeTopics: [],
     watchedUsers: [],
     saveLabel: "",
+    language: "auto",
     telegramChannel: "",
     telegramVaultKey: "",
     telegramBotToken: "",
@@ -172,6 +173,7 @@ function GitHubRadarView({
     excludeTopics: "",
     watchedUsers: "",
     saveLabel: "",
+    language: "auto" as RadarConfig["language"],
     telegramChannel: "",
     telegramVaultKey: "",
     telegramBotToken: "",
@@ -196,6 +198,7 @@ function GitHubRadarView({
       excludeTopics: (c.excludeTopics || []).join(", "),
       watchedUsers: (c.watchedUsers || []).join(", "),
       saveLabel: c.saveLabel || "",
+      language: c.language || "auto",
       telegramChannel: c.telegramChannel || "",
       telegramVaultKey: c.telegramVaultKey || "",
       telegramBotToken: "",
@@ -309,6 +312,7 @@ function GitHubRadarView({
         excludeTopics: splitCsv(draft.excludeTopics),
         watchedUsers: splitCsv(draft.watchedUsers),
         saveLabel: draft.saveLabel.trim(),
+        language: draft.language,
         telegramChannel: draft.telegramChannel.trim(),
         telegramVaultKey: draft.telegramVaultKey.trim(),
         ...(draft.telegramBotToken.trim() ? { telegramBotToken: draft.telegramBotToken.trim() } : {}),
@@ -605,6 +609,26 @@ function GitHubRadarView({
                 <option value="updated">{IS_RU ? "По обновлению" : "Recently updated"}</option>
                 <option value="stars">{IS_RU ? "По звёздам" : "Most stars"}</option>
                 <option value="forks">{IS_RU ? "По форкам" : "Most forks"}</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-[10px] text-muted-foreground">
+                {IS_RU ? "Язык промптов и ответов ИИ" : "AI Prompt & Reply Language"}
+              </span>
+              <select
+                value={draft.language}
+                onChange={(e) =>
+                  setDraft({ ...draft, language: e.target.value as RadarConfig["language"] })
+                }
+                className="h-7 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground"
+              >
+                <option value="auto">{IS_RU ? "Авто (по системе)" : "Auto (system)"}</option>
+                <option value="ru">Русский</option>
+                <option value="en">English</option>
+                <option value="es">Español</option>
+                <option value="de">Deutsch</option>
+                <option value="fr">Français</option>
+                <option value="zh">中文</option>
               </select>
             </label>
           </div>
