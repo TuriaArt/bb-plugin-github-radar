@@ -9,10 +9,14 @@ import {
   createPinnedRadarThread,
   fetchHypeRepos,
   fetchWatchedUsersRepos,
+  generateShortsForRepo,
+  getShortsJobs,
+  getYoutubeJobs,
   loadConfig,
   loadRadarFeed,
   loadTasteProfile,
   openExternalUrl,
+  openLocalPath,
   postToTelegramViaBlindVault,
   refreshRadarFeed,
   resetSeenIds,
@@ -20,14 +24,17 @@ import {
   saveConfig,
   setRadarReaction,
   startRadarChat,
+  uploadYoutubeForRepo,
   type RadarConfig,
   type RadarFeedFile,
   type RadarItem,
   type RadarReactionType,
   type RadarTasteProfile,
+  type ShortsJobStatus,
+  type YoutubeJobStatus,
 } from "./radar-engine.js";
 
-export type { RadarConfig, RadarFeedFile, RadarItem, RadarReactionType, RadarTasteProfile };
+export type { RadarConfig, RadarFeedFile, RadarItem, RadarReactionType, RadarTasteProfile, ShortsJobStatus, YoutubeJobStatus };
 
 export const rpcContract = defineRpcContract({
   radar_get_state: {
@@ -36,6 +43,8 @@ export const rpcContract = defineRpcContract({
       config: z.any(),
       feed: z.any(),
       taste: z.any(),
+      shortsJobs: z.record(z.string(), z.any()).optional(),
+      youtubeJobs: z.record(z.string(), z.any()).optional(),
     }),
   },
   radar_save_config: {
@@ -123,6 +132,42 @@ export const rpcContract = defineRpcContract({
       error: z.string(),
     }),
   },
+  radar_generate_shorts: {
+    input: z.object({
+      id: z.string().min(1),
+      fullName: z.string().min(1),
+      url: z.string().min(1),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      status: z.string(),
+      jobDir: z.string(),
+      mp4Path: z.string(),
+      error: z.string(),
+    }),
+  },
+  radar_open_path: {
+    input: z.object({ path: z.string().min(1) }),
+    output: z.object({ ok: z.boolean(), error: z.string() }),
+  },
+  radar_upload_youtube: {
+    input: z.object({
+      id: z.string().min(1),
+      fullName: z.string().min(1),
+      url: z.string().min(1),
+      summaryRu: z.string().optional(),
+      description: z.string().optional(),
+      language: z.string().optional(),
+      releaseTag: z.string().optional(),
+      releaseUrl: z.string().optional(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      status: z.string(),
+      studioUrl: z.string(),
+      error: z.string(),
+    }),
+  },
 });
 
 const RADAR_CHANGED = "radar-changed";
@@ -147,7 +192,13 @@ export default async function plugin(bb: BbPluginApi) {
         loadRadarFeed(),
         loadTasteProfile(),
       ]);
-      return { config: toPublicConfig(config), feed, taste };
+      return {
+        config: toPublicConfig(config),
+        feed,
+        taste,
+        shortsJobs: getShortsJobs(),
+        youtubeJobs: getYoutubeJobs(),
+      };
     },
     radar_save_config: async (partial) => {
       const incoming = { ...(partial as Record<string, unknown>) };
@@ -260,6 +311,9 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
     radar_post_telegram: async (input) => postToTelegramViaBlindVault(input),
+    radar_generate_shorts: async (input) => generateShortsForRepo(input, broadcast),
+    radar_open_path: async ({ path }) => openLocalPath(path),
+    radar_upload_youtube: async (input) => uploadYoutubeForRepo(input, broadcast),
   });
 
   const usage = [

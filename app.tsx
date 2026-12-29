@@ -11,6 +11,8 @@ import type {
   RadarItem,
   RadarReactionType,
   RadarTasteProfile,
+  ShortsJobStatus,
+  YoutubeJobStatus,
   rpcContract,
 } from "./server";
 import { Button } from "@/components/ui/button";
@@ -35,7 +37,7 @@ const T = IS_RU
       refreshing: "Ищу...",
       filterAll: "Все",
       filterReady: "Есть релиз",
-      filterProto: "Прототип",
+      filterProto: "⚡ Свежачок",
       searchPlaceholder: "Поиск...",
       tastePrefix: "Твой вкус:",
       release: "Релиз",
@@ -46,6 +48,14 @@ const T = IS_RU
       sending: "Шлю...",
       toChat: "💬 В чат",
       creating: "Создаю...",
+      shorts: "🎬 Shorts",
+      shortsRunning: "⏳ Рендер...",
+      shortsReady: "▶ Shorts MP4",
+      shortsError: "⚠ Shorts",
+      ytUpload: "📤 YouTube",
+      ytRunning: "⏳ YouTube...",
+      ytReady: "📺 В Studio",
+      ytError: "⚠ YouTube",
       releaseLink: "Релиз ↗",
       emptyRadar: "Лента пуста. Нажмите «↻ Обновить» или настройте фильтры во вкладке ⚙️ Настройки.",
       emptyWatched: "Добавьте аккаунты GitHub во вкладке ⚙️ Настройки (поле «Отслеживаемые аккаунты»).",
@@ -73,7 +83,7 @@ const T = IS_RU
       refreshing: "Fetching...",
       filterAll: "All",
       filterReady: "Has release",
-      filterProto: "Prototype",
+      filterProto: "⚡ Fresh",
       searchPlaceholder: "Search...",
       tastePrefix: "Your taste:",
       release: "Release",
@@ -84,6 +94,14 @@ const T = IS_RU
       sending: "Sending...",
       toChat: "💬 Chat",
       creating: "Opening...",
+      shorts: "🎬 Shorts",
+      shortsRunning: "⏳ Rendering...",
+      shortsReady: "▶ Shorts MP4",
+      shortsError: "⚠ Shorts",
+      ytUpload: "📤 YouTube",
+      ytRunning: "⏳ YouTube...",
+      ytReady: "📺 Studio",
+      ytError: "⚠ YouTube",
       releaseLink: "Release ↗",
       emptyRadar: "Feed is empty. Click Refresh or adjust your rules in ⚙️ Settings.",
       emptyWatched: "Add GitHub usernames in ⚙️ Settings (Watched GitHub accounts).",
@@ -141,6 +159,10 @@ function GitHubRadarView({
     telegramVaultKey: "",
     telegramBotToken: "",
     hasTelegramBotToken: false,
+    reelsStudioDir: "",
+    reelsMusicPath: "",
+    youtubeStudioUrl: "",
+    protoFilterLabel: "",
   });
   const [feed, setFeed] = useState<RadarFeedFile>({ updatedAt: "", mode: "empty", items: [] });
   const [watched, setWatched] = useState<RadarItem[]>([]);
@@ -164,6 +186,8 @@ function GitHubRadarView({
   const [expanded, setExpanded] = useState(false);
   const [spawningId, setSpawningId] = useState<string | null>(null);
   const [postingId, setPostingId] = useState<string | null>(null);
+  const [shortsJobs, setShortsJobs] = useState<Record<string, ShortsJobStatus>>({});
+  const [youtubeJobs, setYoutubeJobs] = useState<Record<string, YoutubeJobStatus>>({});
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; item: RadarItem } | null>(null);
   const [updateInfo, setUpdateInfo] = useState<{
     currentVersion: string;
@@ -194,6 +218,10 @@ function GitHubRadarView({
     telegramVaultKey: "",
     telegramBotToken: "",
     clearTelegramBotToken: false,
+    reelsStudioDir: "",
+    reelsMusicPath: "",
+    youtubeStudioUrl: "",
+    protoFilterLabel: "",
   });
 
   const showToast = (msg: string) => {
@@ -221,6 +249,10 @@ function GitHubRadarView({
       telegramVaultKey: c.telegramVaultKey || "",
       telegramBotToken: "",
       clearTelegramBotToken: false,
+      reelsStudioDir: c.reelsStudioDir || "",
+      reelsMusicPath: c.reelsMusicPath || "",
+      youtubeStudioUrl: c.youtubeStudioUrl || "",
+      protoFilterLabel: c.protoFilterLabel || "",
     });
   };
 
@@ -253,6 +285,12 @@ function GitHubRadarView({
       syncDraftFromConfig(c);
       setFeed(res.feed as RadarFeedFile);
       setTaste(res.taste as RadarTasteProfile);
+      if (res.shortsJobs && typeof res.shortsJobs === "object") {
+        setShortsJobs(res.shortsJobs as Record<string, ShortsJobStatus>);
+      }
+      if (res.youtubeJobs && typeof res.youtubeJobs === "object") {
+        setYoutubeJobs(res.youtubeJobs as Record<string, YoutubeJobStatus>);
+      }
     } catch (err) {
       setError(String(err));
     } finally {
@@ -353,6 +391,10 @@ function GitHubRadarView({
         telegramVaultKey: draft.telegramVaultKey.trim(),
         ...(draft.telegramBotToken.trim() ? { telegramBotToken: draft.telegramBotToken.trim() } : {}),
         ...(draft.clearTelegramBotToken ? { clearTelegramBotToken: true } : {}),
+        reelsStudioDir: draft.reelsStudioDir.trim(),
+        reelsMusicPath: draft.reelsMusicPath.trim(),
+        youtubeStudioUrl: draft.youtubeStudioUrl.trim(),
+        protoFilterLabel: draft.protoFilterLabel.trim(),
       });
       setConfig(res.config as RadarConfig);
       showToast(T.savedToast);
@@ -451,6 +493,72 @@ function GitHubRadarView({
     const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(item.url)}&text=${encodeURIComponent(shareText)}`;
     await handleOpen(shareUrl);
     showToast("Telegram Share opened (copied to clipboard)");
+  };
+
+  const handleGenerateShorts = async (item: RadarItem) => {
+    const job = shortsJobs[item.id];
+    if (job?.status === "done" && job.mp4Path) {
+      const openRes = await rpc.call("radar_open_path", { path: job.mp4Path });
+      if (!openRes.ok && openRes.error) setError(openRes.error);
+      return;
+    }
+    if (job?.status === "running") return;
+
+    setError(null);
+    try {
+      const res = await rpc.call("radar_generate_shorts", {
+        id: item.id,
+        fullName: item.fullName,
+        url: item.url,
+      });
+      if (!res.ok) {
+        setError(res.error || "Shorts generation failed");
+        return;
+      }
+      showToast(
+        IS_RU
+          ? `🎬 Генерация Shorts запущена для ${item.fullName}`
+          : `🎬 Shorts generation started for ${item.fullName}`,
+      );
+      void loadState();
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const handleUploadYoutube = async (item: RadarItem) => {
+    const job = youtubeJobs[item.id];
+    if (job?.status === "done" && job.studioUrl) {
+      await handleOpen(job.studioUrl);
+      return;
+    }
+    if (job?.status === "running") return;
+
+    setError(null);
+    try {
+      const res = await rpc.call("radar_upload_youtube", {
+        id: item.id,
+        fullName: item.fullName,
+        url: item.url,
+        summaryRu: item.summaryRu,
+        description: item.description,
+        language: item.language,
+        releaseTag: item.latestRelease?.tag,
+        releaseUrl: item.latestRelease?.url,
+      });
+      if (!res.ok) {
+        setError(res.error || "YouTube upload failed");
+        return;
+      }
+      showToast(
+        IS_RU
+          ? `📤 Загрузка на YouTube запущена для ${item.fullName}`
+          : `📤 YouTube upload started for ${item.fullName}`,
+      );
+      void loadState();
+    } catch (err) {
+      setError(String(err));
+    }
   };
 
   const saveLabel = config.saveLabel || T.defaultSave;
@@ -871,6 +979,58 @@ function GitHubRadarView({
             </label>
           </div>
 
+          <div className="space-y-2 rounded-lg border border-border bg-card p-3">
+            <div className="text-[11px] font-semibold">
+              {IS_RU ? "🎬 Генерация Shorts (github-reels-studio)" : "🎬 Shorts Studio (github-reels-studio)"}
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label className="space-y-1">
+                <span className="text-[10px] text-muted-foreground">
+                  {IS_RU ? "Папка студии (пусто = автопоиск)" : "Studio folder (empty = auto-detect)"}
+                </span>
+                <Input
+                  value={draft.reelsStudioDir}
+                  onChange={(e) => setDraft({ ...draft, reelsStudioDir: e.target.value })}
+                  placeholder="C:\...\github-reels-studio"
+                  className="h-7 font-mono text-xs"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-muted-foreground">
+                  {IS_RU ? "Музыка (файл или папка с треками)" : "Music (track file or folder)"}
+                </span>
+                <Input
+                  value={draft.reelsMusicPath}
+                  onChange={(e) => setDraft({ ...draft, reelsMusicPath: e.target.value })}
+                  placeholder="C:\Music\track.mp3"
+                  className="h-7 font-mono text-xs"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-muted-foreground">
+                  {IS_RU ? "URL YouTube Studio (опционально)" : "YouTube Studio URL (optional)"}
+                </span>
+                <Input
+                  value={draft.youtubeStudioUrl}
+                  onChange={(e) => setDraft({ ...draft, youtubeStudioUrl: e.target.value })}
+                  placeholder="https://studio.youtube.com"
+                  className="h-7 font-mono text-xs"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] text-muted-foreground">
+                  {IS_RU ? "Название фильтра прототипов" : "Early/prototype filter label"}
+                </span>
+                <Input
+                  value={draft.protoFilterLabel}
+                  onChange={(e) => setDraft({ ...draft, protoFilterLabel: e.target.value })}
+                  placeholder={T.filterProto}
+                  className="h-7 text-xs"
+                />
+              </label>
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="font-semibold">
@@ -956,7 +1116,7 @@ function GitHubRadarView({
               [
                 { id: "all", label: T.filterAll },
                 { id: "ready", label: T.filterReady },
-                { id: "prototype", label: T.filterProto },
+                { id: "prototype", label: config.protoFilterLabel || T.filterProto },
                 { id: "low-stars", label: "≤100 ★" },
               ] as Array<{ id: QuickFilter; label: string }>
             ).map((f) => (
@@ -1110,6 +1270,78 @@ function GitHubRadarView({
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5">
+                        {(() => {
+                          const sJob = shortsJobs[item.id];
+                          const isRunning = sJob?.status === "running";
+                          const isDone = sJob?.status === "done";
+                          const isErr = sJob?.status === "error";
+                          return (
+                            <button
+                              type="button"
+                              disabled={isRunning}
+                              title={isErr ? sJob?.error : isDone ? sJob?.mp4Path : undefined}
+                              onClick={() => void handleGenerateShorts(item)}
+                              className="cursor-pointer rounded border px-1.5 py-0.5 text-[10.5px] font-semibold"
+                              style={{
+                                borderColor: isDone
+                                  ? "rgba(184,255,59,0.55)"
+                                  : isErr
+                                    ? "rgba(239,68,68,0.55)"
+                                    : "rgba(244,63,94,0.45)",
+                                background: isDone
+                                  ? "rgba(184,255,59,0.16)"
+                                  : isErr
+                                    ? "rgba(239,68,68,0.14)"
+                                    : "rgba(244,63,94,0.14)",
+                                color: isDone ? "#a3e635" : isErr ? "#f87171" : "#fb7185",
+                              }}
+                            >
+                              {isRunning
+                                ? T.shortsRunning
+                                : isDone
+                                  ? T.shortsReady
+                                  : isErr
+                                    ? T.shortsError
+                                    : T.shorts}
+                            </button>
+                          );
+                        })()}
+                        {shortsJobs[item.id]?.status === "done" && (() => {
+                          const yJob = youtubeJobs[item.id];
+                          const yRun = yJob?.status === "running";
+                          const yDone = yJob?.status === "done";
+                          const yErr = yJob?.status === "error";
+                          return (
+                            <button
+                              type="button"
+                              disabled={yRun}
+                              title={yErr ? yJob?.error : yDone ? yJob?.studioUrl : undefined}
+                              onClick={() => void handleUploadYoutube(item)}
+                              className="cursor-pointer rounded border px-1.5 py-0.5 text-[10.5px] font-semibold"
+                              style={{
+                                borderColor: yDone
+                                  ? "rgba(16,185,129,0.55)"
+                                  : yErr
+                                    ? "rgba(239,68,68,0.55)"
+                                    : "rgba(239,68,68,0.45)",
+                                background: yDone
+                                  ? "rgba(16,185,129,0.16)"
+                                  : yErr
+                                    ? "rgba(239,68,68,0.14)"
+                                    : "rgba(239,68,68,0.14)",
+                                color: yDone ? "#34d399" : yErr ? "#f87171" : "#f87171",
+                              }}
+                            >
+                              {yRun
+                                ? T.ytRunning
+                                : yDone
+                                  ? T.ytReady
+                                  : yErr
+                                    ? T.ytError
+                                    : T.ytUpload}
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           disabled={postingId === item.id}

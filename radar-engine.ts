@@ -1,5 +1,5 @@
-import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { createWriteStream, existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -86,6 +86,10 @@ export interface RadarConfig {
   telegramVaultKey: string;
   telegramBotToken?: string;
   hasTelegramBotToken?: boolean;
+  reelsStudioDir?: string;
+  reelsMusicPath?: string;
+  youtubeStudioUrl?: string;
+  protoFilterLabel?: string;
 }
 
 export const DEFAULT_RADAR_CONFIG: RadarConfig = {
@@ -106,6 +110,10 @@ export const DEFAULT_RADAR_CONFIG: RadarConfig = {
   telegramChannel: "",
   telegramVaultKey: "",
   telegramBotToken: "",
+  reelsStudioDir: "",
+  reelsMusicPath: "",
+  youtubeStudioUrl: "",
+  protoFilterLabel: "",
 };
 
 const RADAR_DIR = path.join(os.homedir(), ".bb", "github-radar");
@@ -192,6 +200,10 @@ export async function loadConfig(): Promise<RadarConfig> {
       telegramChannel: typeof p?.telegramChannel === "string" ? p.telegramChannel.trim() : "",
       telegramVaultKey: typeof p?.telegramVaultKey === "string" ? p.telegramVaultKey.trim() : "",
       telegramBotToken: typeof p?.telegramBotToken === "string" ? p.telegramBotToken.trim() : "",
+      reelsStudioDir: typeof p?.reelsStudioDir === "string" ? p.reelsStudioDir.trim() : "",
+      reelsMusicPath: typeof p?.reelsMusicPath === "string" ? p.reelsMusicPath.trim() : "",
+      youtubeStudioUrl: typeof p?.youtubeStudioUrl === "string" ? p.youtubeStudioUrl.trim() : "",
+      protoFilterLabel: typeof p?.protoFilterLabel === "string" ? p.protoFilterLabel.trim() : "",
     };
   } catch {
     return { ...DEFAULT_RADAR_CONFIG };
@@ -1271,4 +1283,392 @@ fetch("https://api.telegram.org/bot" + token + "/sendMessage", {
       },
     );
   });
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Reels Studio (Shorts / Reels generation)
+// ---------------------------------------------------------------------------
+
+export interface ShortsJobStatus {
+  status: "running" | "done" | "error";
+  repoId: string;
+  fullName: string;
+  jobDir: string;
+  mp4Path?: string;
+  logPath?: string;
+  error?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface YoutubeJobStatus {
+  status: "running" | "done" | "error";
+  repoId: string;
+  fullName: string;
+  studioUrl?: string;
+  error?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+const shortsJobs = new Map<string, ShortsJobStatus>();
+const youtubeJobs = new Map<string, YoutubeJobStatus>();
+
+export function getShortsJobs(): Record<string, ShortsJobStatus> {
+  return Object.fromEntries(shortsJobs.entries());
+}
+
+export function getYoutubeJobs(): Record<string, YoutubeJobStatus> {
+  return Object.fromEntries(youtubeJobs.entries());
+}
+
+function resolveReelsStudioDir(configured?: string): string | null {
+  const candidates: string[] = [];
+  if (configured && configured.trim()) {
+    candidates.push(configured.trim());
+  }
+  const home = os.homedir();
+  candidates.push(path.join(home, "github-reels-studio"));
+  const wsRoot = path.join(home, ".bb", "plugins", "environment-personal-workspace", "host-data", "workspaces");
+  if (existsSync(wsRoot)) {
+    try {
+      for (const entry of readdirSync(wsRoot)) {
+        candidates.push(path.join(wsRoot, entry, "github-reels-studio"));
+      }
+    } catch {}
+  }
+  for (const dir of candidates) {
+    if (existsSync(path.join(dir, "generate.py"))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+function resolveMusicTrack(musicPath?: string): string | null {
+  const raw = (musicPath || "").trim();
+  if (!raw) return null;
+  const entries = raw
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const MIN_BYTES = 1 * 1024 * 1024;
+  const MAX_BYTES = 80 * 1024 * 1024;
+  const pool: string[] = [];
+
+  for (const entry of entries) {
+    if (!existsSync(entry)) continue;
+    try {
+      const st = statSync(entry);
+      if (st.isFile()) {
+        pool.push(entry);
+        continue;
+      }
+      if (st.isDirectory()) {
+        for (const f of readdirSync(entry)) {
+          if (!/\.(mp3|wav|flac|m4a|ogg)$/i.test(f)) continue;
+          const full = path.join(entry, f);
+          try {
+            const sz = statSync(full).size;
+            if (sz >= MIN_BYTES && sz <= MAX_BYTES) pool.push(full);
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  if (pool.length > 0) {
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+  return null;
+}
+
+export function openLocalPath(targetPath: string): Promise<{ ok: boolean; error: string }> {
+  const clean = (targetPath || "").trim();
+  if (!clean || !existsSync(clean)) {
+    return Promise.resolve({ ok: false, error: "File or folder not found" });
+  }
+  return new Promise((resolve) => {
+    const cmd = process.platform === "win32" ? "cmd.exe" : process.platform === "darwin" ? "open" : "xdg-open";
+    const args = process.platform === "win32" ? ["/c", "start", "", clean] : [clean];
+    execFile(cmd, args, { windowsHide: true, timeout: 8_000 }, (err) => {
+      if (err) resolve({ ok: false, error: err.message });
+      else resolve({ ok: true, error: "" });
+    });
+  });
+}
+
+export async function generateShortsForRepo(
+  input: { id: string; fullName: string; url: string },
+  onUpdate: () => void,
+): Promise<{ ok: boolean; status: string; jobDir: string; mp4Path: string; error: string }> {
+  const existing = shortsJobs.get(input.id);
+  if (existing?.status === "running") {
+    return { ok: true, status: "running", jobDir: existing.jobDir, mp4Path: "", error: "" };
+  }
+
+  const cfg = await loadConfig();
+  const studioDir = resolveReelsStudioDir(cfg.reelsStudioDir);
+  if (!studioDir) {
+    return {
+      ok: false,
+      status: "error",
+      jobDir: "",
+      mp4Path: "",
+      error: "github-reels-studio not found. Set its folder path in Settings.",
+    };
+  }
+
+  const venvPyWin = path.join(studioDir, ".venv", "Scripts", "python.exe");
+  const venvPyPosix = path.join(studioDir, ".venv", "bin", "python");
+  const pythonExe = existsSync(venvPyWin)
+    ? venvPyWin
+    : existsSync(venvPyPosix)
+      ? venvPyPosix
+      : "python";
+
+  const repoSlug = (input.fullName.split("/")[1] || input.fullName).toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+  const jobDir = path.join(studioDir, "jobs", repoSlug);
+  const mp4Path = path.join(jobDir, `${repoSlug}.mp4`);
+  const logPath = path.join(jobDir, "studio.log");
+  await mkdir(jobDir, { recursive: true });
+
+  const args = [
+    path.join(studioDir, "generate.py"),
+    input.url,
+    "--job",
+    `jobs/${repoSlug}`,
+    "--theme",
+    "obsidian-wine",
+    "--fps",
+    "30",
+  ];
+  const musicTrack = resolveMusicTrack(cfg.reelsMusicPath);
+  if (musicTrack) {
+    args.push("--music", musicTrack);
+  }
+
+  shortsJobs.set(input.id, {
+    status: "running",
+    repoId: input.id,
+    fullName: input.fullName,
+    jobDir,
+    logPath,
+    startedAt: new Date().toISOString(),
+  });
+  onUpdate();
+
+  const logStream = createWriteStream(logPath, { flags: "w" });
+  const child = spawn(pythonExe, args, {
+    cwd: studioDir,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let tailErr = "";
+  child.stdout?.on("data", (chunk) => {
+    logStream.write(chunk);
+  });
+  child.stderr?.on("data", (chunk) => {
+    logStream.write(chunk);
+    tailErr = (tailErr + String(chunk)).slice(-600);
+  });
+
+  child.on("error", (err) => {
+    logStream.end();
+    shortsJobs.set(input.id, {
+      status: "error",
+      repoId: input.id,
+      fullName: input.fullName,
+      jobDir,
+      logPath,
+      error: err.message,
+      startedAt: shortsJobs.get(input.id)?.startedAt || new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+    });
+    onUpdate();
+  });
+
+  child.on("close", (code) => {
+    logStream.end();
+    if (code === 0 && existsSync(mp4Path)) {
+      shortsJobs.set(input.id, {
+        status: "done",
+        repoId: input.id,
+        fullName: input.fullName,
+        jobDir,
+        mp4Path,
+        logPath,
+        startedAt: shortsJobs.get(input.id)?.startedAt || new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      });
+    } else {
+      shortsJobs.set(input.id, {
+        status: "error",
+        repoId: input.id,
+        fullName: input.fullName,
+        jobDir,
+        logPath,
+        error: tailErr.trim() || `Exit code ${code}`,
+        startedAt: shortsJobs.get(input.id)?.startedAt || new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      });
+    }
+    onUpdate();
+  });
+
+  return { ok: true, status: "running", jobDir, mp4Path: "", error: "" };
+}
+
+export async function uploadYoutubeForRepo(
+  input: {
+    id: string;
+    fullName: string;
+    url: string;
+    summaryRu?: string;
+    description?: string;
+    language?: string;
+    releaseTag?: string;
+    releaseUrl?: string;
+  },
+  onUpdate: () => void,
+): Promise<{ ok: boolean; status: string; studioUrl: string; error: string }> {
+  const existing = youtubeJobs.get(input.id);
+  if (existing?.status === "running") {
+    return { ok: true, status: "running", studioUrl: "", error: "" };
+  }
+
+  const cfg = await loadConfig();
+  const studioDir = resolveReelsStudioDir(cfg.reelsStudioDir);
+  if (!studioDir) {
+    return { ok: false, status: "error", studioUrl: "", error: "github-reels-studio not found" };
+  }
+
+  const repoSlug = (input.fullName.split("/")[1] || input.fullName).toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+  const jobDir = path.join(studioDir, "jobs", repoSlug);
+  const namedMp4 = path.join(jobDir, `${repoSlug}.mp4`);
+  const legacyMp4 = path.join(jobDir, "final.mp4");
+  const mp4Path = shortsJobs.get(input.id)?.mp4Path || (existsSync(namedMp4) ? namedMp4 : legacyMp4);
+  if (!existsSync(mp4Path)) {
+    return { ok: false, status: "error", studioUrl: "", error: "Generate Shorts MP4 first" };
+  }
+
+  const uploadScript = path.join(os.homedir(), ".bb", "youtube-hub", "youtube_upload.py");
+  if (!existsSync(uploadScript)) {
+    return { ok: false, status: "error", studioUrl: "", error: "youtube_upload.py not found in ~/.bb/youtube-hub" };
+  }
+
+  const venvPyWin = path.join(studioDir, ".venv", "Scripts", "python.exe");
+  const venvPyPosix = path.join(studioDir, ".venv", "bin", "python");
+  const pythonExe = existsSync(venvPyWin) ? venvPyWin : existsSync(venvPyPosix) ? venvPyPosix : "python";
+
+  const repoName = input.fullName.split("/")[1] || input.fullName;
+  const summary = (input.summaryRu || input.description || "").trim();
+  const titleBase = summary ? `${repoName} — ${summary.split(/[.!?]/)[0]}` : `${input.fullName} — Open Source обзор`;
+  const title = `${titleBase.slice(0, 90)} #shorts`;
+
+  const tgChannel = (cfg.telegramChannel || "").trim();
+  const tgUrl = tgChannel.startsWith("@")
+    ? `https://t.me/${tgChannel.slice(1)}`
+    : tgChannel.startsWith("http")
+      ? tgChannel
+      : "";
+
+  const descLines = [
+    summary || `${input.fullName} — open-source project on GitHub.`,
+    "",
+    `🔗 GitHub: ${input.url}`,
+    input.releaseUrl ? `📦 Release ${input.releaseTag || ""}: ${input.releaseUrl}` : "",
+    tgUrl ? `✈️ Telegram: ${tgUrl}` : "",
+    "",
+    `#opensource #github ${input.language ? `#${input.language.toLowerCase().replace(/[^a-z0-9а-яё]+/gi, "")}` : ""} #shorts`.trim(),
+  ].filter(Boolean);
+
+  const descPath = path.join(jobDir, "yt_desc.txt");
+  await writeFile(descPath, descLines.join("\n"), "utf8");
+
+  youtubeJobs.set(input.id, {
+    status: "running",
+    repoId: input.id,
+    fullName: input.fullName,
+    startedAt: new Date().toISOString(),
+  });
+  onUpdate();
+
+  const child = spawn(
+    pythonExe,
+    [
+      uploadScript,
+      "--video",
+      mp4Path,
+      "--title",
+      title,
+      "--description-file",
+      descPath,
+      "--privacy",
+      "private",
+      "--visible",
+    ],
+    { cwd: path.dirname(uploadScript), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+  );
+
+  let outBuf = "";
+  let errBuf = "";
+  child.stdout?.on("data", (c) => {
+    outBuf += String(c);
+  });
+  child.stderr?.on("data", (c) => {
+    errBuf = (errBuf + String(c)).slice(-600);
+  });
+
+  child.on("error", (err) => {
+    youtubeJobs.set(input.id, {
+      status: "error",
+      repoId: input.id,
+      fullName: input.fullName,
+      error: err.message,
+      startedAt: youtubeJobs.get(input.id)?.startedAt || new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+    });
+    onUpdate();
+  });
+
+  child.on("close", (code) => {
+    const defaultStudioUrl = (cfg.youtubeStudioUrl || "").trim() || "https://studio.youtube.com";
+    let parsedOk = code === 0;
+    let studioUrl = defaultStudioUrl;
+    let errMsg = errBuf.trim() || `Exit code ${code}`;
+    try {
+      const idx = outBuf.lastIndexOf("{");
+      if (idx >= 0) {
+        const j = JSON.parse(outBuf.slice(idx));
+        parsedOk = Boolean(j?.ok);
+        if (j?.url) studioUrl = String(j.url);
+        if (j?.error) errMsg = String(j.error);
+      }
+    } catch {}
+
+    if (parsedOk) {
+      youtubeJobs.set(input.id, {
+        status: "done",
+        repoId: input.id,
+        fullName: input.fullName,
+        studioUrl,
+        startedAt: youtubeJobs.get(input.id)?.startedAt || new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      });
+    } else {
+      youtubeJobs.set(input.id, {
+        status: "error",
+        repoId: input.id,
+        fullName: input.fullName,
+        error: errMsg,
+        startedAt: youtubeJobs.get(input.id)?.startedAt || new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      });
+    }
+    onUpdate();
+  });
+
+  return { ok: true, status: "running", studioUrl: "", error: "" };
 }
